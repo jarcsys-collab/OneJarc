@@ -61,6 +61,27 @@ export function powerBiEmbedUrl(def: Definition, tenantId: string): string | nul
   return url.toString();
 }
 
+const LOGIN_HINT = /^[^\s@]{1,64}@[^\s@]{1,189}$/;
+
+/**
+ * A tool whose address asks for single sign-on (`?sso=1`, e.g. JARC Database) gets the viewer's
+ * work email as Microsoft's `login_hint`, so the tool's own Microsoft sign-in picks that account
+ * without the account picker when the browser holds several. Only a suggestion: Microsoft still
+ * authenticates and the tool still verifies. HTTPS addresses only; an existing hint is kept.
+ */
+export function withLoginHint(targetUrl: string, email: string | undefined): string {
+  let url: URL;
+  try {
+    url = new URL(targetUrl);
+  } catch {
+    return targetUrl;
+  }
+  if (url.protocol !== "https:" || url.searchParams.get("sso") !== "1" || url.searchParams.has("login_hint")) return targetUrl;
+  if (!email || !LOGIN_HINT.test(email)) return targetUrl;
+  url.searchParams.set("login_hint", email);
+  return url.toString();
+}
+
 /** /api/tools — the native tool catalog. Mounted behind requireApiAuth and express.json. */
 export function createToolsRouter(opts: { config: Config; logger: Logger; tools: ToolRepository }): Router {
   const { config, logger, tools } = opts;
@@ -176,7 +197,13 @@ export function createToolsRouter(opts: { config: Config; logger: Logger; tools:
     }
     const targetUrl = typeof def.applicationUrl === "string" ? def.applicationUrl : "";
     if (!targetUrl) return fail(res, 422, "This tool has no application URL configured.");
-    res.json({ authorized: true, category, toolName: name, targetUrl, openBehavior: def.openBehavior ?? "new-tab" });
+    res.json({
+      authorized: true,
+      category,
+      toolName: name,
+      targetUrl: withLoginHint(targetUrl, currentUser(req)?.email),
+      openBehavior: def.openBehavior ?? "new-tab",
+    });
   });
 
   // --- POST /api/tools/<action> (the 9 admin actions) ---

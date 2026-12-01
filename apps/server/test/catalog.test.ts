@@ -334,6 +334,20 @@ describe("launch (get-tool-creds)", () => {
     expect((await user.post("/api/tools/launch").send({ toolName: "expense tracker" })).body.targetUrl).toBe("https://expenses.example.test/");
   });
 
+  it("a single-sign-on tool (?sso=1) gets the viewer's email as Microsoft's login_hint", async () => {
+    const repo = new MongoToolRepository(mongo.freshDb());
+    const admin = await signedInAgent(buildApp(makeConfig({ DEV_AUTH_BYPASS_OID: ADMIN_OID }), { tools: repo }));
+    const user = await signedInAgent(
+      buildApp(makeConfig({ DEV_AUTH_BYPASS_OID: USER_OID, DEV_AUTH_BYPASS_EMAIL: "ana.cruz@jarcgroup.example" }), { tools: repo }),
+    );
+    const sso = (await admin.post("/api/tools/create").send(createPayload({ toolName: "JARC Database", link: "https://db.example.test/?sso=1" }))).body.id as string;
+    const plain = (await admin.post("/api/tools/create").send(createPayload({ toolName: "Plain Tool", link: "https://plain.example.test/?x=1" }))).body.id as string;
+    expect((await user.post("/api/tools/launch").send({ toolId: sso })).body.targetUrl).toBe(
+      "https://db.example.test/?sso=1&login_hint=ana.cruz%40jarcgroup.example",
+    );
+    expect((await user.post("/api/tools/launch").send({ toolId: plain })).body.targetUrl).toBe("https://plain.example.test/?x=1");
+  });
+
   it("Power BI opens the secure-embed URL with the viewer's own sign-in", async () => {
     const { user, report } = await setup();
     const res = await user.post("/api/tools/launch").send({ toolName: "Sales Report", toolId: report });
