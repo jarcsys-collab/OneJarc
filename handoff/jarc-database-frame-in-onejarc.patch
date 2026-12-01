@@ -1,0 +1,592 @@
+From 4c85e4d9ff31ab3b48dd20d7803f92adcbc74e1f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 02:38:25 +0000
+Subject: [PATCH] feat(auth): open inside OneJarc's frame (FRAME_ANCESTORS,
+ in-frame sign-in)
+
+FRAME_ANCESTORS (exact https origins, e.g. https://onejarc.jarcgroup.ph)
+lets only those sites, plus JARC itself, show JARC's pages in a frame:
+frame-ancestors 'self' <origins> and no X-Frame-Options on pages. The
+JSON API stays unframable. Unset keeps today's headers exactly.
+
+Microsoft's pages refuse frames, so inside a frame sign-in uses MSAL
+ssoSilent (automatic when opened from OneJarc with ?sso=1) or, when the
+browser keeps Microsoft's cookie out of the hidden frame, the Sign in
+with Microsoft button opens loginPopup. Both return to /auth/blank.html,
+a new empty page with no script (register it as an extra SPA redirect
+URI). The ID token goes through the same one-time server check with the
+same nonce; then the frame reloads, signed in. A closed pop-up changes
+nothing; a blocked one asks to allow pop-ups. Sign-out inside the frame
+ends the JARC session only. Outside a frame nothing changes.
+
+The session cookie stays SameSite=Strict, so the frame works when
+OneJarc and JARC share a registrable domain (*.jarcgroup.ph).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_012URQK2ry2BpnXtjAYDFw5V
+---
+ server/.env.example                        |   4 +
+ server/README.md                           |  15 +++
+ server/scripts/railway-variables-filter.js |   2 +-
+ server/src/app.js                          |  12 ++-
+ server/src/config/index.js                 |  27 +++++-
+ server/src/middleware/security-headers.js  |  17 +++-
+ server/tests/entra-frontend.test.js        |  97 +++++++++++++++++++-
+ server/tests/frame-ancestors.test.js       | 101 +++++++++++++++++++++
+ server/tests/support/fake-msal.js          |  23 +++++
+ site/assets/AppController.js               |  10 +-
+ site/assets/EntraAuth.js                   |  42 ++++++++-
+ 11 files changed, 340 insertions(+), 10 deletions(-)
+ create mode 100644 server/tests/frame-ancestors.test.js
+
+diff --git a/server/.env.example b/server/.env.example
+index bcea67e..49ae083 100644
+--- a/server/.env.example
++++ b/server/.env.example
+@@ -42,6 +42,10 @@ ENTRA_ADMIN_ROLE=JARC.Admin
+ # hours after sign-in (1–24, default 8).
+ SESSION_IDLE_MINUTES=30
+ SESSION_MAX_HOURS=8
++# Optional: the sites allowed to show JARC inside a frame (OneJarc), e.g. https://onejarc.jarcgroup.ph. Comma-separated
++# exact origins, https only. Empty: nobody may frame JARC. Signing in inside the frame needs both sites under the same
++# domain (e.g. *.jarcgroup.ph) and /auth/blank.html on this site registered as an extra SPA redirect URI.
++FRAME_ANCESTORS=
+ 
+ # Workspace permissions.
+ #   role_based          (default; also used when this is empty or not exactly one of these values) workspace
+diff --git a/server/README.md b/server/README.md
+index 05215cd..0b00d38 100644
+--- a/server/README.md
++++ b/server/README.md
+@@ -317,6 +317,21 @@ puts `email` in a member's ID token when the `email` optional claim is added und
+ it JARC shows `preferred_username` (usually the work address) instead.
+ Local mode (`/`) and `?storage=api` keep the temporary sign-in.
+ 
++**Opened from OneJarc.** With `?sso=1` (and optionally `&login_hint=<work email>`, which OneJarc adds) and no JARC
++session, sign-in starts by itself, without the account picker; both parameters leave the address bar at once and a tab
++tries at most once until a sign-in succeeds.
++
++**Inside OneJarc's frame** (`FRAME_ANCESTORS=https://onejarc.jarcgroup.ph`). Pages then allow only JARC itself and those
++sites to frame them (`frame-ancestors`, no `X-Frame-Options`); the JSON API stays unframable. Microsoft's pages refuse
++frames, so inside the frame sign-in uses MSAL `ssoSilent` (a hidden frame, automatic when opened from OneJarc) or, when the
++browser keeps Microsoft's cookie out of it, **Sign in with Microsoft** opens a pop-up (`loginPopup`) that closes on its
++own when the person is already signed in. Both return to `/auth/blank.html`, an empty page with no script: add
++`https://<this site>/auth/blank.html` as an extra **Single-page application** redirect URI. The ID token goes through the
++same one-time check; then the frame reloads, signed in. Sign-out inside the frame ends the JARC session only (OneJarc
++owns the Microsoft sign-out). JARC's session cookie is `SameSite=Strict`, so it reaches the frame only when OneJarc and
++JARC share a registrable domain (`onejarc.jarcgroup.ph` and `database.jarcgroup.ph` do; two `*.up.railway.app` addresses
++don't), and the browser must allow pop-ups for this site the first time.
++
+ ## Temporary parts
+ 
+ - `MemoryStateRepository` keeps the state **in server memory only**. Restarting the server clears it.
+diff --git a/server/scripts/railway-variables-filter.js b/server/scripts/railway-variables-filter.js
+index 0f285da..335df2a 100644
+--- a/server/scripts/railway-variables-filter.js
++++ b/server/scripts/railway-variables-filter.js
+@@ -10,7 +10,7 @@
+ "use strict";
+ const SHOW = new Set([
+   "NODE_ENV", "DATA_STORE", "MONGODB_DB_NAME", "AUTH_MODE", "ACCESS_POLICY", "JARC_BETA_OPEN_EDITING",
+-  "ENTRA_TENANT_ID", "ENTRA_SPA_CLIENT_ID", "ENTRA_REDIRECT_URI", "ENTRA_ADMIN_ROLE", "SESSION_IDLE_MINUTES", "SESSION_MAX_HOURS",
++  "ENTRA_TENANT_ID", "ENTRA_SPA_CLIENT_ID", "ENTRA_REDIRECT_URI", "ENTRA_ADMIN_ROLE", "SESSION_IDLE_MINUTES", "SESSION_MAX_HOURS", "FRAME_ANCESTORS",
+   "ATTACHMENTS_MAX_TOTAL_MB", "ATTACHMENTS_STORE", "ATTACHMENTS_S3_REGION", "ATTACHMENTS_S3_FORCE_PATH_STYLE", "ATTACHMENTS_S3_MAX_TOTAL_MB", "ATTACHMENTS_MIGRATION_MAX_FILE_MB",
+   "MONDAY_INTEGRATION_ENABLED", "MONDAY_API_VERSION", "HOST", "PORT",
+   "GOOGLE_DRIVE_ENABLED", "GOOGLE_DRIVE_REDIRECT_URI", "ATTACHMENTS_GDRIVE_MAX_TOTAL_MB", "MID_ATTACHMENTS_MIGRATION", "MID_MIGRATION_CONCURRENCY",
+diff --git a/server/src/app.js b/server/src/app.js
+index b48ea2c..c2fc9df 100644
+--- a/server/src/app.js
++++ b/server/src/app.js
+@@ -22,7 +22,8 @@ const { sessionAuthentication, stillAllowed } = require("./auth/session");
+ const { canManageDrive, actorCanManageDrive } = require("./integrations/google-drive/access");
+ const { Access } = require("./auth/access");
+ const { apiNotFound, errorHandler, sendError } = require("./middleware/errors");
+-const { securityHeaders, cspReportHandler } = require("./middleware/security-headers");
++const { securityHeaders, cspReportHandler, frameAncestorsOf } = require("./middleware/security-headers");
++const BLANK_SIGN_IN_PAGE = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Signing in…</title></head><body></body></html>";
+ const { employeeRoutes, JarcAccessIndex, AccessAdminService } = require("./employees");
+ const { ActivityStream } = require("./realtime/activity-stream");
+ const { eventRoutes, entraSessionCheck } = require("./routes/events");
+@@ -354,6 +355,15 @@ function createApp({ securityHeadersOptions = {}, employees: employeesOption = n
+   });
+   if (shell) app.use(assetCacheHeaders(shell.hashes, shell.msal));
+   app.get("/vendor/msal-browser.min.js", (req, res) => { if (!res.get("Cache-Control")) res.set("Cache-Control", "public, max-age=3600"); res.type("text/javascript").sendFile(MSAL_BUNDLE); });
++  // Where Microsoft returns a sign-in made inside OneJarc's frame (MSAL pop-up or hidden frame; EntraAuth.signInInFrame): an
++  // empty page with no script, so the response waits in its address for the JARC page that opened it to read. Register it as an
++  // extra SPA redirect URI in the Entra app registration. Framable only as the pages are (FRAME_ANCESTORS).
++  if (auth?.entra) {
++    app.get("/auth/blank.html", (req, res) => res.set({
++      "Cache-Control": "no-store",
++      "Content-Security-Policy": `default-src 'none'; base-uri 'none'; form-action 'none'; ${frameAncestorsOf(auth.entra)}`
++    }).type("html").send(BLANK_SIGN_IN_PAGE));
++  }
+   app.use(express.static(siteDir, { index: "index.html", dotfiles: "ignore" }));
+   app.use((req, res) => sendError(res, 404, "NOT_FOUND", "Not found."));
+   app.use(errorHandler(logger));
+diff --git a/server/src/config/index.js b/server/src/config/index.js
+index ee61de7..d9a3f01 100644
+--- a/server/src/config/index.js
++++ b/server/src/config/index.js
+@@ -361,11 +361,36 @@ function loadAuthConfig(env, nodeEnv, dataStore) {
+       // Requests that change data must come from this origin (checked with the CSRF token).
+       appOrigin: redirect.origin, adminRole,
+       sessionIdleMinutes: wholeNumberSetting(env, "SESSION_IDLE_MINUTES", 30, 5, 480),
+-      sessionMaxHours: wholeNumberSetting(env, "SESSION_MAX_HOURS", 8, 1, 24)
++      sessionMaxHours: wholeNumberSetting(env, "SESSION_MAX_HOURS", 8, 1, 24),
++      frameAncestors: loadFrameAncestors(env, production)
+     })
+   };
+ }
+ 
++// FRAME_ANCESTORS: the sites allowed to show JARC inside a frame (OneJarc), e.g. "https://onejarc.jarcgroup.ph". Comma- or
++// space-separated exact origins: https only (http only for localhost outside production), no path, query, wildcard or user info.
++// Empty (the default) keeps framing refused everywhere. For signing in inside the frame JARC's session cookie must reach it,
++// which browsers allow only when both sites share a registrable domain (e.g. *.jarcgroup.ph; *.up.railway.app doesn't count).
++const MAX_FRAME_ANCESTORS = 5;
++function loadFrameAncestors(env, production) {
++  const raw = String(env.FRAME_ANCESTORS || "").trim();
++  if (!raw) return Object.freeze([]);
++  const origins = [];
++  for (const entry of raw.split(/[\s,]+/).filter(Boolean)) {
++    let url;
++    try { url = new URL(entry); } catch { throw new ConfigError(`FRAME_ANCESTORS: "${entry}" isn't a full address such as https://onejarc.example.com.`); }
++    const local = url.hostname === "localhost";
++    const okProtocol = url.protocol === "https:" || (url.protocol === "http:" && local && !production);
++    if (!okProtocol) throw new ConfigError("FRAME_ANCESTORS addresses must use https (plain http only for localhost outside production).");
++    if (entry.includes("*") || url.username || url.password || url.search || url.hash || (url.pathname !== "/" && url.pathname !== "")) {
++      throw new ConfigError(`FRAME_ANCESTORS: "${entry}" must be just an origin (scheme and host, optional port), with no path, query or wildcard.`);
++    }
++    if (!origins.includes(url.origin)) origins.push(url.origin);
++  }
++  if (origins.length > MAX_FRAME_ANCESTORS) throw new ConfigError(`FRAME_ANCESTORS allows at most ${MAX_FRAME_ANCESTORS} addresses.`);
++  return Object.freeze(origins);
++}
++
+ // ACCESS_POLICY selects how workspace permissions are decided (auth/access.js):
+ //   role_based          (default) workspace memberships and the JARC.Admin app role. Use this in production.
+ //   development_shared  DEVELOPMENT COLLABORATION: every signed-in employee of the configured Entra tenant can create
+diff --git a/server/src/middleware/security-headers.js b/server/src/middleware/security-headers.js
+index 754f44c..e41e498 100644
+--- a/server/src/middleware/security-headers.js
++++ b/server/src/middleware/security-headers.js
+@@ -4,6 +4,7 @@
+ //                                  nosniff, Permissions-Policy (camera, microphone, geolocation off), Strict-Transport-Security
+ //                                  (production over HTTPS only; no includeSubDomains/preload: the host is a Railway domain).
+ //   Enforced CSP, pages:           frame-ancestors 'none'; base-uri 'self'; object-src 'none' (nothing the app does can break).
++//                                  With FRAME_ANCESTORS set (OneJarc): frame-ancestors 'self' <those origins>, and no X-Frame-Options.
+ //   Enforced CSP, /api:            frame-ancestors 'none' only. Not default-src 'none': a page opened on a JSON URL (as the
+ //                                  browser tests do with /api/v1/health) could then no longer fetch, and JSON is never rendered.
+ //   Report-only CSP, pages:        the full policy below, derived from what site/ loads. Enforcement comes after review.
+@@ -50,6 +51,15 @@ function contentSecurityPolicy({ entra = null, reportUri = null } = {}) {
+ 
+ const ENFORCED_PAGE_CSP = "frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
+ const ENFORCED_API_CSP = "frame-ancestors 'none'";
++
++// Pages may be shown in a frame only by the sites in FRAME_ANCESTORS (config: entra.frameAncestors, already validated as exact
++// https origins) and then also by JARC itself (MSAL's hidden sign-in frame lands on /auth/blank.html). Without the setting:
++// nobody, as before. X-Frame-Options can't name another site, so a page that allows those sites leaves it out (browsers
++// that understand CSP use frame-ancestors anyway). The JSON API is never framable.
++function frameAncestorsOf(entra) {
++  const list = Array.isArray(entra?.frameAncestors) ? entra.frameAncestors : [];
++  return list.length ? `frame-ancestors 'self' ${list.join(" ")}` : "frame-ancestors 'none'";
++}
+ const HSTS = "max-age=31536000";
+ const PERMISSIONS = "camera=(), microphone=(), geolocation=()";
+ 
+@@ -63,7 +73,8 @@ const overHttps = (req) => req.secure || String(req.get?.("x-forwarded-proto") |
+ function securityHeaders({ environment = "development", entra = null, reportUri = null, hsts = null, enforce = false, apiPrefix = "/api" } = {}) {
+   if (reportUri !== null && !/^\/[A-Za-z0-9/_-]{1,200}$/.test(reportUri)) throw new Error("securityHeaders reportUri must be a same-origin path.");
+   const fullPolicy = contentSecurityPolicy({ entra, reportUri });
+-  const pagePolicy = enforce ? `${fullPolicy}; frame-ancestors 'none'` : ENFORCED_PAGE_CSP;
++  const frameAncestors = frameAncestorsOf(entra), framable = frameAncestors !== "frame-ancestors 'none'";
++  const pagePolicy = enforce ? `${fullPolicy}; ${frameAncestors}` : `${frameAncestors}; base-uri 'self'; object-src 'none'`;
+   const hstsOn = typeof hsts === "boolean" ? () => hsts : (req) => environment === "production" && overHttps(req);
+   const isApi = (req) => req.path === apiPrefix || req.path.startsWith(`${apiPrefix}/`);
+ 
+@@ -75,7 +86,7 @@ function securityHeaders({ environment = "development", entra = null, reportUri
+       const add = (name, value) => { if (res.getHeader(name) === undefined) res.setHeader(name, value); };
+       const ownPolicy = res.getHeader("Content-Security-Policy") !== undefined;
+       add("X-Content-Type-Options", "nosniff");
+-      add("X-Frame-Options", "DENY");
++      if (api || !framable) add("X-Frame-Options", "DENY");
+       add("Referrer-Policy", "strict-origin-when-cross-origin");
+       add("Permissions-Policy", PERMISSIONS);
+       if (https) add("Strict-Transport-Security", HSTS);
+@@ -151,4 +162,4 @@ function cspReportHandler({ logger = console, perMinute = 60, now = () => Date.n
+   return router;
+ }
+ 
+-module.exports = { securityHeaders, cspReportHandler, contentSecurityPolicy, violationsOf, blockedOrigin, ENFORCED_PAGE_CSP, ENFORCED_API_CSP };
++module.exports = { securityHeaders, cspReportHandler, contentSecurityPolicy, frameAncestorsOf, violationsOf, blockedOrigin, ENFORCED_PAGE_CSP, ENFORCED_API_CSP };
+diff --git a/server/tests/entra-frontend.test.js b/server/tests/entra-frontend.test.js
+index 4789028..ed12388 100644
+--- a/server/tests/entra-frontend.test.js
++++ b/server/tests/entra-frontend.test.js
+@@ -27,10 +27,11 @@ after(async () => { await app.close(); });
+ 
+ // One browser (cookie jar + storage) that can load several pages (redirects, refresh).
+ function browser() { return { cookies: new Map(), session: memoryStorage(), local: memoryStorage() }; }
+-function page(b, url = "/?storage=resource") {
++// framed: the page is shown inside another page's frame (OneJarc): window.top isn't the page's own window.
++function page(b, url = "/?storage=resource", { framed = false } = {}) {
+   const at = new URL(url, ORIGIN);
+   const events = [], navigations = [], requests = [];
+-  const location = { origin: ORIGIN, pathname: at.pathname, search: at.search, hash: at.hash, assign(target) { navigations.push(String(target)); } };
++  const location = { origin: ORIGIN, pathname: at.pathname, search: at.search, hash: at.hash, assign(target) { navigations.push(String(target)); }, reload() { navigations.push("reload"); } };
+   const history = { replaceState(_s, _t, target) { const next = new URL(target, ORIGIN); Object.assign(location, { pathname: next.pathname, search: next.search, hash: next.hash }); } };
+   const fetchImpl = async (target, init = {}) => {
+     const u = new URL(target, ORIGIN);
+@@ -44,6 +45,8 @@ function page(b, url = "/?storage=resource") {
+     return res;
+   };
+   const window = { location, history, sessionStorage: b.session, localStorage: b.local, dispatchEvent: (e) => events.push(e.type), addEventListener() {}, fetch: fetchImpl };
++  window.self = window;
++  window.top = framed ? { framedBy: "OneJarc" } : window;
+   const quiet = { log: (...a) => consoleLines.push(a.join(" ")), warn: (...a) => consoleLines.push(a.join(" ")), error: (...a) => consoleLines.push(a.join(" ")), info() {}, debug() {} };
+   const context = vm.createContext({ window, console: quiet, URL, URLSearchParams, AbortController, setTimeout, clearTimeout, structuredClone, crypto: globalThis.crypto, document: {}, CustomEvent: class { constructor(type) { this.type = type; } } });
+   vm.runInContext(FAKE_MSAL, context, { filename: "fake-msal.js" });
+@@ -320,3 +323,93 @@ describe("Requests, errors and sessions", () => {
+     } finally { await dev.close(); }
+   });
+ });
++
++describe("Inside OneJarc's frame", () => {
++  const BLANK = `${ORIGIN}/auth/blank.html`;
++  const calls = (p, name) => p.msal.calls().filter((c) => c.call === name);
++  const framedPage = (b, url = "/?storage=resource") => page(b, url, { framed: true });
++
++  test("opened from OneJarc: a silent Microsoft sign-in in a hidden frame (no redirect), then a reload signs the page in", async () => {
++    const b = browser();
++    const p = framedPage(b, "/?storage=resource&sso=1&login_hint=ana%40jarc.example");
++    const out = await p.prepare();
++    assert.equal(out.entra.framed, true);
++    loginAs(p, "ana");
++    same(await out.entra.signIn({ auto: true, ...out.autoSignIn }), { outcome: "signed-in" });
++    const [silent] = calls(p, "ssoSilent");
++    same([silent.scopes, silent.prompt, silent.loginHint, silent.redirectUri, silent.hasNonce], [["openid", "profile", "email"], undefined, "ana@jarc.example", BLANK, true]);
++    assert.equal(calls(p, "loginRedirect").length, 0, "Microsoft's page is never loaded in the frame");
++    same(p.navigations, ["reload"]);
++    assert.ok(b.cookies.has("__Host-jarc_session"));
++    assert.equal(p.requests.filter((r) => r.bodyHasToken).length, 1, "the ID token travels exactly once");
++    assert.ok(![...b.session.store.values(), ...b.local.store.values()].some((v) => /eyJ/.test(v)), "no token is kept in browser storage");
++    const reloaded = framedPage(b);
++    assert.equal((await reloaded.prepare()).state, "signed-in");
++  });
++
++  test("the browser keeps Microsoft out of the hidden frame: the sign-in screen stays; its button opens a pop-up with the same account", async () => {
++    const b = browser();
++    const p = framedPage(b, "/?storage=resource&sso=1&login_hint=ana%40jarc.example");
++    const out = await p.prepare();
++    loginAs(p, "ana");
++    p.msal.setSilent("fail");
++    same(await out.entra.signIn({ auto: true, ...out.autoSignIn }), { outcome: "needs-click" });
++    assert.ok(!b.cookies.has("__Host-jarc_session"));
++    same(p.navigations, []);
++    same(await out.entra.signIn(), { outcome: "signed-in" });
++    const [popup] = calls(p, "loginPopup");
++    same([popup.prompt, popup.loginHint, popup.redirectUri, popup.hasNonce], [undefined, "ana@jarc.example", BLANK, true]);
++    assert.ok(b.cookies.has("__Host-jarc_session"));
++    same(p.navigations, ["reload"]);
++    p.msal.setSilent("ok");
++  });
++
++  test("no hint from OneJarc: the pop-up lets the person pick an account", async () => {
++    const b = browser();
++    const p = framedPage(b);
++    const out = await p.prepare();
++    loginAs(p, "ben");
++    same(await out.entra.signIn(), { outcome: "signed-in" });
++    same(calls(p, "loginPopup")[0].prompt, "select_account");
++  });
++
++  test("a closed pop-up changes nothing; a blocked pop-up is an error (the screen says to allow pop-ups)", async () => {
++    const b = browser();
++    const p = framedPage(b);
++    const out = await p.prepare();
++    loginAs(p, "ana");
++    p.msal.setPopup("cancel");
++    same(await out.entra.signIn(), { outcome: "cancelled" });
++    p.msal.setPopup("blocked");
++    await assert.rejects(out.entra.signIn(), (error) => error.errorCode === "popup_window_error");
++    assert.ok(!b.cookies.has("__Host-jarc_session"));
++    same(p.navigations, []);
++    p.msal.setPopup("ok");
++  });
++
++  test("SIGN-OUT inside the frame ends JARC's session only: no Microsoft sign-out page, the frame reloads to the sign-in screen", async () => {
++    const b = browser();
++    const p = framedPage(b);
++    const out = await p.prepare();
++    loginAs(p, "ana");
++    await out.entra.signIn();
++    assert.ok(b.cookies.has("__Host-jarc_session"));
++    const signedInPage = framedPage(b);
++    const signedInOut = await signedInPage.prepare();
++    await signedInOut.entra.signOut();
++    assert.ok(!b.cookies.has("__Host-jarc_session"));
++    same(signedInPage.navigations, ["reload"]);
++    assert.equal(b.session.getItem("jarc-auth-signed-out"), null);
++    assert.equal((await framedPage(b).prepare()).state, "signed-out");
++  });
++
++  test("not in a frame: sign-in still goes to Microsoft's page by redirect", async () => {
++    const p = page(browser());
++    const out = await p.prepare();
++    assert.equal(out.entra.framed, false);
++    loginAs(p, "ana");
++    await out.entra.signIn();
++    assert.equal(calls(p, "ssoSilent").length + calls(p, "loginPopup").length, 0);
++    assert.equal(calls(p, "loginRedirect").length, 1);
++  });
++});
+diff --git a/server/tests/frame-ancestors.test.js b/server/tests/frame-ancestors.test.js
+new file mode 100644
+index 0000000..063b0dc
+--- /dev/null
++++ b/server/tests/frame-ancestors.test.js
+@@ -0,0 +1,101 @@
++// Inside OneJarc's frame: FRAME_ANCESTORS (config), the page headers that let only those sites frame JARC (security-headers.js),
++// and the empty page Microsoft returns to for a sign-in made inside the frame (/auth/blank.html, app.js). Synthetic data only.
++const { test, describe, before, after } = require("node:test");
++const assert = require("node:assert/strict");
++const express = require("express");
++const { loadConfig } = require("../src/config");
++const { securityHeaders, frameAncestorsOf } = require("../src/middleware/security-headers");
++const { startApp, startEntraApp, entraEnv } = require("./helpers");
++const { createTokenIssuer } = require("./support/entra-tokens");
++
++const ONEJARC = "https://onejarc.jarcgroup.example";
++const listen = (app) => new Promise((resolve) => { const s = app.listen(0, "127.0.0.1", () => resolve({ server: s, url: `http://127.0.0.1:${s.address().port}` })); });
++const close = (s) => new Promise((r) => (s ? s.close(r) : r()));
++
++describe("FRAME_ANCESTORS", () => {
++  const frames = (value, extra = {}) => loadConfig(entraEnv({ ENTRA_REDIRECT_URI: "http://localhost:3000/", FRAME_ANCESTORS: value, ...extra })).entra.frameAncestors;
++
++  test("not set: nobody may frame JARC (as before)", () => {
++    assert.deepEqual(frames(undefined), []);
++    assert.deepEqual(frames("  "), []);
++  });
++  test("exact https origins, comma- or space-separated, duplicates and a trailing slash dropped", () => {
++    assert.deepEqual(frames(`${ONEJARC}/, ${ONEJARC} https://other.jarcgroup.example:8443`), [ONEJARC, "https://other.jarcgroup.example:8443"]);
++  });
++  test("refused: plain http (except localhost outside production), paths, queries, wildcards, user info, too many", () => {
++    for (const bad of ["http://onejarc.jarcgroup.example", `${ONEJARC}/app`, `${ONEJARC}/?x=1`, `${ONEJARC}/#x`, "https://*.jarcgroup.example", "https://me:pw@onejarc.jarcgroup.example", "onejarc.jarcgroup.example"]) {
++      assert.throws(() => frames(bad), /FRAME_ANCESTORS/, bad);
++    }
++    assert.deepEqual(frames("http://localhost:5173"), ["http://localhost:5173"]);
++    assert.throws(() => frames(Array.from({ length: 6 }, (_, i) => `https://a${i}.jarcgroup.example`).join(",")), /at most 5/);
++  });
++  test("production refuses plain http even for localhost", () => {
++    const env = entraEnv({ NODE_ENV: "production", DATA_STORE: "mongodb", ENTRA_REDIRECT_URI: "https://database.jarcgroup.example/", FRAME_ANCESTORS: "http://localhost:5173" });
++    assert.throws(() => loadConfig(env), /FRAME_ANCESTORS/);
++  });
++});
++
++describe("page headers with FRAME_ANCESTORS", () => {
++  let allowed, closed;
++  before(async () => {
++    const build = (entra) => {
++      const app = express();
++      app.use(securityHeaders({ entra }));
++      app.get("/", (req, res) => res.type("html").send("<p>page</p>"));
++      app.get("/api/v1/x", (req, res) => res.json({ ok: true }));
++      return listen(app);
++    };
++    allowed = await build({ tenantId: "t", frameAncestors: [ONEJARC] });
++    closed = await build({ tenantId: "t", frameAncestors: [] });
++  });
++  after(async () => { await close(allowed?.server); await close(closed?.server); });
++
++  test("pages: only JARC itself and the listed sites may frame them; no X-Frame-Options (it can't name another site)", async () => {
++    const res = await fetch(`${allowed.url}/`);
++    assert.match(res.headers.get("content-security-policy"), new RegExp(`^frame-ancestors 'self' ${ONEJARC}; base-uri 'self'; object-src 'none'$`));
++    assert.equal(res.headers.get("x-frame-options"), null);
++  });
++  test("the JSON API is never framable", async () => {
++    const res = await fetch(`${allowed.url}/api/v1/x`);
++    assert.equal(res.headers.get("content-security-policy"), "frame-ancestors 'none'");
++    assert.equal(res.headers.get("x-frame-options"), "DENY");
++  });
++  test("an empty list keeps today's headers exactly", async () => {
++    const res = await fetch(`${closed.url}/`);
++    assert.equal(res.headers.get("content-security-policy"), "frame-ancestors 'none'; base-uri 'self'; object-src 'none'");
++    assert.equal(res.headers.get("x-frame-options"), "DENY");
++    assert.equal(frameAncestorsOf(null), "frame-ancestors 'none'");
++  });
++});
++
++describe("/auth/blank.html (where a sign-in made inside the frame returns)", () => {
++  let issuer;
++  before(async () => { issuer = await createTokenIssuer(); });
++
++  test("an empty page: no script, never cached, framable only by JARC and FRAME_ANCESTORS", async () => {
++    const app = await startEntraApp({ issuer, entra: { frameAncestors: [ONEJARC] } });
++    try {
++      const res = await fetch(`${app.url}/auth/blank.html#code=x&state=y`);
++      assert.equal(res.status, 200);
++      assert.match(res.headers.get("content-type"), /^text\/html/);
++      assert.equal(res.headers.get("cache-control"), "no-store");
++      assert.equal(res.headers.get("content-security-policy"), `default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self' ${ONEJARC}`);
++      assert.equal(res.headers.get("x-frame-options"), null);
++      const body = await res.text();
++      assert.ok(!/<script/i.test(body));
++    } finally { await app.close(); }
++  });
++  test("without FRAME_ANCESTORS it still answers (a pop-up isn't framed) but can't be framed", async () => {
++    const app = await startEntraApp({ issuer });
++    try {
++      const res = await fetch(`${app.url}/auth/blank.html`);
++      assert.equal(res.status, 200);
++      assert.match(res.headers.get("content-security-policy"), /frame-ancestors 'none'$/);
++      assert.equal(res.headers.get("x-frame-options"), "DENY");
++    } finally { await app.close(); }
++  });
++  test("without Microsoft sign-in there is no such page", async () => {
++    const app = await startApp();
++    try { assert.equal((await fetch(`${app.url}/auth/blank.html`)).status, 404); } finally { await app.close(); }
++  });
++});
+diff --git a/server/tests/support/fake-msal.js b/server/tests/support/fake-msal.js
+index 5a3852d..22ce008 100644
+--- a/server/tests/support/fake-msal.js
++++ b/server/tests/support/fake-msal.js
+@@ -37,11 +37,34 @@
+     }
+     async clearCache() { store.removeItem("fake-msal-cache"); log({ call: "clearCache" }); }
+     async acquireTokenSilent() { log({ call: "acquireTokenSilent" }); throw new BrowserAuthError("not_used_by_jarc"); }
++    // Inside OneJarc's frame (EntraAuth.signInInFrame): no page change. ssoSilent fails while setSilent("fail") (the browser kept
++    // Microsoft's cookie out of the hidden frame); loginPopup follows setPopup("ok" | "cancel" | "blocked").
++    async ssoSilent(request) {
++      log({ call: "ssoSilent", ...this.requestShape(request) });
++      if (read("fake-msal-silent", "ok") !== "ok") throw new BrowserAuthError("interaction_required");
++      return this.tokenResult(request);
++    }
++    async loginPopup(request) {
++      log({ call: "loginPopup", ...this.requestShape(request) });
++      const mode = read("fake-msal-popup", "ok");
++      if (mode === "cancel") throw new BrowserAuthError("user_cancelled");
++      if (mode === "blocked") throw new BrowserAuthError("popup_window_error");
++      return this.tokenResult(request);
++    }
++    requestShape(request) { return { scopes: request.scopes, prompt: request.prompt, loginHint: request.loginHint, redirectUri: request.redirectUri, hasNonce: typeof request.nonce === "string" && request.nonce.length >= 32 }; }
++    async tokenResult(request) {
++      const person = read("fake-msal-next-login", null);
++      if (!person) throw new BrowserAuthError("no_account");
++      const idToken = await window.__fakeMsal.idTokenSource({ person, nonce: request.nonce });
++      return { account: { homeAccountId: `${person.oid}.tenant`, username: person.email, name: person.name }, idToken, accessToken: "fake-graph-access-token-must-never-be-sent" };
++    }
+   }
+ 
+   window.__fakeMsal = {
+     setNextLogin: (person) => write("fake-msal-next-login", person),
+     setFailure: (mode) => write("fake-msal-failure", mode),
++    setSilent: (mode) => write("fake-msal-silent", mode),
++    setPopup: (mode) => write("fake-msal-popup", mode),
+     calls: () => read("fake-msal-calls", []),
+     // Default for browser tests: the TEST-ONLY server mints an ID token for this nonce, signed with its local test key.
+     idTokenSource: async ({ person, nonce }) => {
+diff --git a/site/assets/AppController.js b/site/assets/AppController.js
+index d5d7d07..ff16be5 100644
+--- a/site/assets/AppController.js
++++ b/site/assets/AppController.js
+@@ -653,9 +653,17 @@ class AppController {
+   // A gate means the person's session ended: search results, recents and filters of the Command Center are dropped
+   // before the gate shows, so the next person at this computer can't open them.
+   showEntraGate(state, options = {}) { this.entraGate = state; this.command?.reset(); this.fabric?.forget(); this.employees?.forget(); this.clearModuleReturn?.(); this.navOpen = false; this.applyNav(); this.view.renderEntraGate(state, this.model, options); }
++  // Inside OneJarc's frame signIn resolves with an outcome instead of leaving the page (EntraAuth.signInInFrame): Microsoft needs
++  // the person, or they closed the pop-up → back to where they were (the sign-in screen, or the app for an administrator's
++  // "Sign in again"). A signed-in outcome reloads the page.
+   entraSignIn(options) {
+     this.view.renderEntraGate(this.entraGate || "signed-out", this.model, { busy: true });
+-    this.entra.signIn(options).catch(() => this.showEntraGate("error", { message: "Microsoft sign-in couldn't start. Check your connection, then try again." }));
++    this.entra.signIn(options).then((result) => {
++      if (result?.outcome !== "needs-click" && result?.outcome !== "cancelled") return;
++      if (this.signedIn) this.update(); else this.showEntraGate(this.entraGate || "signed-out");
++    }).catch(() => this.showEntraGate("error", { message: this.entra.framed
++      ? "Microsoft sign-in didn't finish. If your browser blocked a pop-up, allow pop-ups for this site, then try again."
++      : "Microsoft sign-in couldn't start. Check your connection, then try again." }));
+   }
+   // P4-0: a sensitive administrator write answered 403 REAUTH_REQUIRED (the JARC.Admin sign-in is too old). The session stays
+   // valid, so nothing is closed: one toast at a time offers "Sign in again" (the usual Microsoft sign-in, which comes back to this
+diff --git a/site/assets/EntraAuth.js b/site/assets/EntraAuth.js
+index 2ac3503..ecd4a6e 100644
+--- a/site/assets/EntraAuth.js
++++ b/site/assets/EntraAuth.js
+@@ -21,13 +21,21 @@ class EntraAuth {
+   static AUTO_SIGN_IN_PARAM = "sso";               // ?sso=1: opened from OneJarc, start Microsoft sign-in by itself
+   static AUTO_TRIED_KEY = "jarc-auth-auto-tried";  // this tab already made its automatic attempt
+   static LOGIN_HINT = /^[^\s@]{1,64}@[^\s@]{1,189}$/;
++  // Inside OneJarc's frame Microsoft's pages can't be shown (they refuse frames), so sign-in happens in a hidden frame or a
++  // pop-up that returns here: an empty page served by JARC (server/src/app.js), registered as an extra SPA redirect URI.
++  static FRAME_REDIRECT_PATH = "/auth/blank.html";
+ 
+-  constructor(config, adapter, { location = window.location, history = window.history, session = window.sessionStorage } = {}) {
++  // True when this page is shown inside another page's frame (OneJarc). A cross-origin parent can make the check throw: framed.
++  static isFramed(win = window) { try { return win.self !== win.top; } catch { return true; } }
++
++  constructor(config, adapter, { location = window.location, history = window.history, session = window.sessionStorage, framed = EntraAuth.isFramed() } = {}) {
+     this.config = config;
+     this.adapter = adapter;
+     this.location = location;
+     this.history = history;
+     this.session = session;
++    this.framed = framed;
++    this.loginHint = null; // from OneJarc (?login_hint=…): kept for the pop-up if the silent sign-in needs the person
+   }
+ 
+   // The storage mode for a page that is the landing point of a Microsoft redirect (sign-in response at the redirect
+@@ -126,8 +134,10 @@ class EntraAuth {
+ 
+   // Microsoft's sign-in page (organizational accounts of the configured tenant only), with a server-issued nonce.
+   // "Sign in with Microsoft" lets the person pick an account; an automatic sign-in from OneJarc doesn't ask.
++  // Inside OneJarc's frame see signInInFrame: it returns { outcome } instead of leaving the page.
+   async signIn({ auto = false, loginHint } = {}) {
+     const { nonce } = await this.adapter.http.request("POST", "/auth/sign-in/start");
++    if (this.framed) return this.signInInFrame({ auto, loginHint, nonce });
+     this.rememberReturnUrl();
+     const app = await this.msalApp();
+     await app.handleRedirectPromise(); // clears any interaction left over from an earlier attempt
+@@ -151,10 +161,40 @@ class EntraAuth {
+     return session;
+   }
+ 
++  // Sign-in inside OneJarc's frame, with the same server-issued nonce and the same one-time ID token check as the redirect:
++  //   automatic (opened from OneJarc): MSAL ssoSilent in a hidden frame. It works when the browser lets Microsoft's sign-in
++  //               cookie into that frame; otherwise { outcome: "needs-click" } and the sign-in screen offers its button.
++  //   the button: MSAL loginPopup, a pop-up window (a click lets the browser open it) that closes on its own when the person
++  //               is already signed in to Microsoft. Cancelled → { outcome: "cancelled" }; a blocked pop-up throws.
++  // Both return to FRAME_REDIRECT_PATH. With a session the page reloads in place (JARC's normal startup, signed in).
++  async signInInFrame({ auto, loginHint, nonce }) {
++    if (loginHint) this.loginHint = loginHint;
++    const app = await this.msalApp();
++    const request = { scopes: [...EntraAuth.SCOPES], nonce, redirectUri: new URL(EntraAuth.FRAME_REDIRECT_PATH, this.config.redirectUri).href };
++    if (this.loginHint) request.loginHint = this.loginHint;
++    else if (!auto) request.prompt = "select_account";
++    let result;
++    try { result = auto ? await app.ssoSilent(request) : await app.loginPopup(request); }
++    catch (error) {
++      if (auto) return { outcome: "needs-click" };
++      if (error?.errorCode === "user_cancelled") return { outcome: "cancelled" };
++      throw error;
++    }
++    try { await app.clearCache?.(); } catch { /* best effort: the session cookie is what JARC uses from now on */ }
++    if (!result?.idToken) return { outcome: auto ? "needs-click" : "cancelled" };
++    await this.adapter.http.request("POST", "/auth/session", JSON.stringify({ idToken: result.idToken }));
++    try { this.session.removeItem(EntraAuth.AUTO_TRIED_KEY); } catch { /* best effort */ }
++    this.location.reload();
++    return { outcome: "signed-in" };
++  }
++
+   // Ends the JARC session, then signs out of Microsoft and returns to JARC's sign-in page in the same storage mode.
++  // Inside OneJarc's frame only JARC's session ends (Microsoft's sign-out page can't be framed, and OneJarc owns the
++  // Microsoft sign-in there): the page reloads to JARC's sign-in screen.
+   async signOut() {
+     try { await this.adapter.http.request("POST", "/auth/sign-out"); } catch { /* already signed out or expired */ }
+     this.adapter.useCsrfToken(null);
++    if (this.framed) { this.location.reload(); return; }
+     this.rememberReturnUrl();
+     try { this.session.setItem(EntraAuth.SIGNED_OUT_KEY, "1"); } catch { /* best effort */ }
+     this.location.assign(`${this.config.authority}/oauth2/v2.0/logout?post_logout_redirect_uri=${encodeURIComponent(this.config.redirectUri)}`);
+-- 
+2.43.0
+
