@@ -1,0 +1,122 @@
+From d8120da0610888f5e1c44430f71e632f80036c52 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 02:12:38 +0000
+Subject: [PATCH] feat(launch): pass the viewer's email as login_hint to
+ single-sign-on tools
+
+A tool whose address contains ?sso=1 (for example JARC Database) now
+gets the signed-in user's work email as Microsoft's login_hint on
+launch, so its own Microsoft sign-in skips the account picker when the
+browser is signed in to several Microsoft accounts. It's only a hint:
+Microsoft still authenticates and the tool still verifies. HTTPS
+addresses only; an existing hint is kept; other tools are unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_012URQK2ry2BpnXtjAYDFw5V
+---
+ apps/server/src/api/tools.ts        | 29 ++++++++++++++++++++++++++++-
+ apps/server/test/catalog.test.ts    | 14 ++++++++++++++
+ apps/server/test/login-hint.test.ts | 19 +++++++++++++++++++
+ 3 files changed, 61 insertions(+), 1 deletion(-)
+ create mode 100644 apps/server/test/login-hint.test.ts
+
+diff --git a/apps/server/src/api/tools.ts b/apps/server/src/api/tools.ts
+index 2b9e2db..8cdf8e2 100644
+--- a/apps/server/src/api/tools.ts
++++ b/apps/server/src/api/tools.ts
+@@ -61,6 +61,27 @@ export function powerBiEmbedUrl(def: Definition, tenantId: string): string | nul
+   return url.toString();
+ }
+ 
++const LOGIN_HINT = /^[^\s@]{1,64}@[^\s@]{1,189}$/;
++
++/**
++ * A tool whose address asks for single sign-on (`?sso=1`, e.g. JARC Database) gets the viewer's
++ * work email as Microsoft's `login_hint`, so the tool's own Microsoft sign-in picks that account
++ * without the account picker when the browser holds several. Only a suggestion: Microsoft still
++ * authenticates and the tool still verifies. HTTPS addresses only; an existing hint is kept.
++ */
++export function withLoginHint(targetUrl: string, email: string | undefined): string {
++  let url: URL;
++  try {
++    url = new URL(targetUrl);
++  } catch {
++    return targetUrl;
++  }
++  if (url.protocol !== "https:" || url.searchParams.get("sso") !== "1" || url.searchParams.has("login_hint")) return targetUrl;
++  if (!email || !LOGIN_HINT.test(email)) return targetUrl;
++  url.searchParams.set("login_hint", email);
++  return url.toString();
++}
++
+ /** /api/tools — the native tool catalog. Mounted behind requireApiAuth and express.json. */
+ export function createToolsRouter(opts: { config: Config; logger: Logger; tools: ToolRepository }): Router {
+   const { config, logger, tools } = opts;
+@@ -176,7 +197,13 @@ export function createToolsRouter(opts: { config: Config; logger: Logger; tools:
+     }
+     const targetUrl = typeof def.applicationUrl === "string" ? def.applicationUrl : "";
+     if (!targetUrl) return fail(res, 422, "This tool has no application URL configured.");
+-    res.json({ authorized: true, category, toolName: name, targetUrl, openBehavior: def.openBehavior ?? "new-tab" });
++    res.json({
++      authorized: true,
++      category,
++      toolName: name,
++      targetUrl: withLoginHint(targetUrl, currentUser(req)?.email),
++      openBehavior: def.openBehavior ?? "new-tab",
++    });
+   });
+ 
+   // --- POST /api/tools/<action> (the 9 admin actions) ---
+diff --git a/apps/server/test/catalog.test.ts b/apps/server/test/catalog.test.ts
+index 27508b5..a429492 100644
+--- a/apps/server/test/catalog.test.ts
++++ b/apps/server/test/catalog.test.ts
+@@ -334,6 +334,20 @@ describe("launch (get-tool-creds)", () => {
+     expect((await user.post("/api/tools/launch").send({ toolName: "expense tracker" })).body.targetUrl).toBe("https://expenses.example.test/");
+   });
+ 
++  it("a single-sign-on tool (?sso=1) gets the viewer's email as Microsoft's login_hint", async () => {
++    const repo = new MongoToolRepository(mongo.freshDb());
++    const admin = await signedInAgent(buildApp(makeConfig({ DEV_AUTH_BYPASS_OID: ADMIN_OID }), { tools: repo }));
++    const user = await signedInAgent(
++      buildApp(makeConfig({ DEV_AUTH_BYPASS_OID: USER_OID, DEV_AUTH_BYPASS_EMAIL: "ana.cruz@jarcgroup.example" }), { tools: repo }),
++    );
++    const sso = (await admin.post("/api/tools/create").send(createPayload({ toolName: "JARC Database", link: "https://db.example.test/?sso=1" }))).body.id as string;
++    const plain = (await admin.post("/api/tools/create").send(createPayload({ toolName: "Plain Tool", link: "https://plain.example.test/?x=1" }))).body.id as string;
++    expect((await user.post("/api/tools/launch").send({ toolId: sso })).body.targetUrl).toBe(
++      "https://db.example.test/?sso=1&login_hint=ana.cruz%40jarcgroup.example",
++    );
++    expect((await user.post("/api/tools/launch").send({ toolId: plain })).body.targetUrl).toBe("https://plain.example.test/?x=1");
++  });
++
+   it("Power BI opens the secure-embed URL with the viewer's own sign-in", async () => {
+     const { user, report } = await setup();
+     const res = await user.post("/api/tools/launch").send({ toolName: "Sales Report", toolId: report });
+diff --git a/apps/server/test/login-hint.test.ts b/apps/server/test/login-hint.test.ts
+new file mode 100644
+index 0000000..5f9790b
+--- /dev/null
++++ b/apps/server/test/login-hint.test.ts
+@@ -0,0 +1,19 @@
++import { describe, expect, it } from "vitest";
++import { withLoginHint } from "../src/api/tools.js";
++
++describe("login_hint for single-sign-on tools", () => {
++  it("withLoginHint only adds a hint to HTTPS ?sso=1 addresses, with a plausible email, never over an existing hint", () => {
++    const email = "ana.cruz@jarcgroup.example";
++    expect(withLoginHint("https://db.example.test/?sso=1", email)).toBe("https://db.example.test/?sso=1&login_hint=ana.cruz%40jarcgroup.example");
++    expect(withLoginHint("https://db.example.test/boards/x?sso=1#top", email)).toBe(
++      "https://db.example.test/boards/x?sso=1&login_hint=ana.cruz%40jarcgroup.example#top",
++    );
++    for (const url of ["https://db.example.test/", "https://db.example.test/?sso=0", "https://db.example.test/?sso=true", "http://db.example.test/?sso=1", "not a url"]) {
++      expect(withLoginHint(url, email)).toBe(url);
++    }
++    expect(withLoginHint("https://db.example.test/?sso=1&login_hint=other%40x.example", email)).toBe("https://db.example.test/?sso=1&login_hint=other%40x.example");
++    for (const bad of [undefined, "", "no-at-sign", "two words@x.example"]) {
++      expect(withLoginHint("https://db.example.test/?sso=1", bad)).toBe("https://db.example.test/?sso=1");
++    }
++  });
++});
+-- 
+2.43.0
+
