@@ -1,0 +1,221 @@
+From 98126b4e1370284b638f4df5c099281efc785fb3 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 03:28:51 +0000
+Subject: [PATCH] fix(auth): open the in-frame sign-in pop-up straight from the
+ click
+
+Browsers (Safari especially) open a pop-up only straight after a click,
+and MSAL opens it as soon as loginPopup is called. The click used to wait
+for the server nonce and the MSAL script first. Now, inside OneJarc's
+frame, both are fetched while the sign-in screen shows (and when the
+administrator re-auth toast appears), so the click calls loginPopup at
+once. A preparation is used once and only while its nonce is under 8
+minutes old (the server keeps it 10). A click during a preparation waits
+for it instead of asking for a second nonce, so two sign-in attempts
+never race for the attempt cookie. Outside a frame nothing changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_012URQK2ry2BpnXtjAYDFw5V
+---
+ server/tests/entra-frontend.test.js | 48 ++++++++++++++++++++++++
+ site/assets/AppController.js        | 13 +++++--
+ site/assets/EntraAuth.js            | 57 ++++++++++++++++++++++++++---
+ 3 files changed, 110 insertions(+), 8 deletions(-)
+
+diff --git a/server/tests/entra-frontend.test.js b/server/tests/entra-frontend.test.js
+index ed12388..7e2e385 100644
+--- a/server/tests/entra-frontend.test.js
++++ b/server/tests/entra-frontend.test.js
+@@ -328,6 +328,54 @@ describe("Inside OneJarc's frame", () => {
+   const BLANK = `${ORIGIN}/auth/blank.html`;
+   const calls = (p, name) => p.msal.calls().filter((c) => c.call === name);
+   const framedPage = (b, url = "/?storage=resource") => page(b, url, { framed: true });
++  const starts = (p) => p.requests.filter((r) => r.method === "POST" && r.path === "/api/v1/auth/sign-in/start").length;
++
++  test("POP-UP READY: prepared before the click, the button opens the pop-up at once (nothing awaited first)", async () => {
++    const b = browser();
++    const p = framedPage(b);
++    const out = await p.prepare();
++    loginAs(p, "ana");
++    assert.equal(await out.entra.prepareFrameSignIn(), true);
++    assert.equal(starts(p), 1, "the nonce is fetched while the sign-in screen shows");
++    const pending = out.entra.signIn();
++    assert.equal(calls(p, "loginPopup").length, 1, "loginPopup is called in the same turn as the click");
++    same(await pending, { outcome: "signed-in" });
++    assert.equal(starts(p), 1, "no second nonce");
++    assert.ok(b.cookies.has("__Host-jarc_session"));
++  });
++
++  test("POP-UP READY: a preparation older than 8 minutes isn't used; the click fetches a fresh nonce", async () => {
++    const b = browser();
++    const p = framedPage(b);
++    const out = await p.prepare();
++    loginAs(p, "ana");
++    await out.entra.prepareFrameSignIn();
++    const later = Date.now() + 9 * 60 * 1000;
++    out.entra.now = () => later;
++    same(await out.entra.signIn(), { outcome: "signed-in" });
++    assert.equal(starts(p), 2);
++  });
++
++  test("POP-UP READY: a click while it is still being prepared waits for it: one nonce, never two racing", async () => {
++    const b = browser();
++    const p = framedPage(b);
++    const out = await p.prepare();
++    loginAs(p, "ana");
++    const preparing = out.entra.prepareFrameSignIn();
++    assert.equal(out.entra.prepareFrameSignIn(), preparing, "never two preparations at once");
++    same(await out.entra.signIn(), { outcome: "signed-in" });
++    assert.equal(await preparing, true);
++    assert.equal(starts(p), 1);
++    assert.equal(out.entra.prepared, null, "used once");
++    assert.ok(b.cookies.has("__Host-jarc_session"));
++  });
++
++  test("POP-UP READY: outside a frame nothing is prepared", async () => {
++    const p = page(browser());
++    const out = await p.prepare();
++    assert.equal(await out.entra.prepareFrameSignIn(), false);
++    assert.equal(starts(p), 0);
++  });
+ 
+   test("opened from OneJarc: a silent Microsoft sign-in in a hidden frame (no redirect), then a reload signs the page in", async () => {
+     const b = browser();
+diff --git a/site/assets/AppController.js b/site/assets/AppController.js
+index ff16be5..ef71015 100644
+--- a/site/assets/AppController.js
++++ b/site/assets/AppController.js
+@@ -108,7 +108,8 @@ class AppController {
+         // person; whoever signs in next only ever reads their own, after the others are deleted (BoardCache.prepare).
+         if (signIn.state === "denied" && typeof BoardCache === "function") BoardCache.clearAll();
+         if (signIn.state !== "signed-in") {
+-          this.showEntraGate(signIn.state, { claim: Boolean(signIn.me?.accountManagement?.canClaimSuperAdmin) });
++          // (No pop-up preparation while an automatic sign-in starts: both would ask the server for the nonce.)
++          this.showEntraGate(signIn.state, { claim: Boolean(signIn.me?.accountManagement?.canClaimSuperAdmin), ...(signIn.autoSignIn ? { prepare: false } : {}) });
+           // Opened from OneJarc (?sso=1) without a JARC session: go straight to Microsoft, which already knows the person.
+           if (signIn.autoSignIn) this.entraSignIn({ auto: true, ...signIn.autoSignIn });
+           return;
+@@ -652,7 +653,12 @@ class AppController {
+   get signedIn() { return Boolean(this.auth.authenticated) && !this.entraGate; }
+   // A gate means the person's session ended: search results, recents and filters of the Command Center are dropped
+   // before the gate shows, so the next person at this computer can't open them.
+-  showEntraGate(state, options = {}) { this.entraGate = state; this.command?.reset(); this.fabric?.forget(); this.employees?.forget(); this.clearModuleReturn?.(); this.navOpen = false; this.applyNav(); this.view.renderEntraGate(state, this.model, options); }
++  // Inside OneJarc's frame a screen that offers "Sign in with Microsoft" also gets that sign-in ready (EntraAuth.prepareFrameSignIn),
++  // so the click can open the pop-up at once; options.prepare === false skips it (an automatic sign-in is starting).
++  showEntraGate(state, options = {}) {
++    this.entraGate = state; this.command?.reset(); this.fabric?.forget(); this.employees?.forget(); this.clearModuleReturn?.(); this.navOpen = false; this.applyNav(); this.view.renderEntraGate(state, this.model, options);
++    if (options.prepare !== false && ["signed-out", "expired", "error"].includes(state)) this.entra?.prepareFrameSignIn?.();
++  }
+   // Inside OneJarc's frame signIn resolves with an outcome instead of leaving the page (EntraAuth.signInInFrame): Microsoft needs
+   // the person, or they closed the pop-up → back to where they were (the sign-in screen, or the app for an administrator's
+   // "Sign in again"). A signed-in outcome reloads the page.
+@@ -660,7 +666,7 @@ class AppController {
+     this.view.renderEntraGate(this.entraGate || "signed-out", this.model, { busy: true });
+     this.entra.signIn(options).then((result) => {
+       if (result?.outcome !== "needs-click" && result?.outcome !== "cancelled") return;
+-      if (this.signedIn) this.update(); else this.showEntraGate(this.entraGate || "signed-out");
++      if (this.signedIn) { this.update(); this.entra.prepareFrameSignIn?.(); } else this.showEntraGate(this.entraGate || "signed-out");
+     }).catch(() => this.showEntraGate("error", { message: this.entra.framed
+       ? "Microsoft sign-in didn't finish. If your browser blocked a pop-up, allow pop-ups for this site, then try again."
+       : "Microsoft sign-in couldn't start. Check your connection, then try again." }));
+@@ -671,6 +677,7 @@ class AppController {
+   offerReauth() {
+     if (!this.entra || this.entraGate || this.reauthToast?.isConnected) return;
+     this.reauthToast = this.view.toast(StorageError.describe(StorageError.CODES.REAUTH_REQUIRED).message, { label: "Sign in again", onClick: () => { this.reauthToast = null; this.entraSignIn(); } });
++    this.entra.prepareFrameSignIn?.(); // inside OneJarc's frame: the toast's click opens the pop-up at once
+   }
+   // Resource mode: re-render after records load or server IDs replace temporary ones, but never under an open
+   // dialog (it re-renders when the dialog closes) or while a field is being edited (the next update shows it; old
+diff --git a/site/assets/EntraAuth.js b/site/assets/EntraAuth.js
+index ecd4a6e..6138183 100644
+--- a/site/assets/EntraAuth.js
++++ b/site/assets/EntraAuth.js
+@@ -28,14 +28,42 @@ class EntraAuth {
+   // True when this page is shown inside another page's frame (OneJarc). A cross-origin parent can make the check throw: framed.
+   static isFramed(win = window) { try { return win.self !== win.top; } catch { return true; } }
+ 
+-  constructor(config, adapter, { location = window.location, history = window.history, session = window.sessionStorage, framed = EntraAuth.isFramed() } = {}) {
++  // A prepared sign-in (prepareFrameSignIn) is used only while its nonce is clearly fresh: the server keeps it 10 minutes.
++  static PREPARED_MAX_AGE_MS = 8 * 60 * 1000;
++
++  constructor(config, adapter, { location = window.location, history = window.history, session = window.sessionStorage, framed = EntraAuth.isFramed(), now = () => Date.now() } = {}) {
+     this.config = config;
+     this.adapter = adapter;
+     this.location = location;
+     this.history = history;
+     this.session = session;
+     this.framed = framed;
++    this.now = now;
+     this.loginHint = null; // from OneJarc (?login_hint=…): kept for the pop-up if the silent sign-in needs the person
++    this.prepared = null;  // { nonce, app, at }: the next in-frame sign-in, ready before the click (prepareFrameSignIn)
++    this.preparing = null; // the preparation still running, if any: a click waits for it (one nonce per browser at a time)
++  }
++
++  // Inside a frame a browser opens a pop-up only straight after a click, and MSAL opens it at once when loginPopup is called. So
++  // the nonce (a server request) and MSAL (a script) are fetched beforehand, while the sign-in screen shows, and the button's
++  // click calls loginPopup without waiting for anything. Outside a frame, or if it fails, the click just works as before.
++  // The server keeps one sign-in attempt per browser (its cookie), so there is never more than one preparation at a time.
++  prepareFrameSignIn() {
++    if (!this.framed) return Promise.resolve(false);
++    if (this.preparing) return this.preparing;
++    this.prepared = null;
++    this.preparing = Promise.all([this.adapter.http.request("POST", "/auth/sign-in/start"), this.msalApp()])
++      .then(([start, app]) => { this.prepared = { nonce: start.nonce, app, at: this.now() }; return true; })
++      .catch(() => false)
++      .finally(() => { this.preparing = null; });
++    return this.preparing;
++  }
++
++  // The prepared sign-in, taken once, if it's still fresh.
++  takePrepared() {
++    const ready = this.prepared;
++    this.prepared = null;
++    return ready && this.now() - ready.at < EntraAuth.PREPARED_MAX_AGE_MS ? ready : null;
+   }
+ 
+   // The storage mode for a page that is the landing point of a Microsoft redirect (sign-in response at the redirect
+@@ -134,8 +162,26 @@ class EntraAuth {
+ 
+   // Microsoft's sign-in page (organizational accounts of the configured tenant only), with a server-issued nonce.
+   // "Sign in with Microsoft" lets the person pick an account; an automatic sign-in from OneJarc doesn't ask.
+-  // Inside OneJarc's frame see signInInFrame: it returns { outcome } instead of leaving the page.
+-  async signIn({ auto = false, loginHint } = {}) {
++  // Inside OneJarc's frame see signInInFrame: it returns { outcome } instead of leaving the page. A click there uses the prepared
++  // sign-in when there is a fresh one, so nothing is awaited before the pop-up opens (not async for that reason).
++  // A click while the preparation is still running waits for it rather than asking for a second nonce (the later server answer
++  // would replace the first attempt's cookie); only then may a strict browser block the pop-up, and the screen says so.
++  signIn({ auto = false, loginHint } = {}) {
++    if (this.framed && !auto) {
++      const ready = this.takePrepared();
++      if (ready) return this.signInInFrame({ auto, loginHint, nonce: ready.nonce, app: ready.app });
++      if (this.preparing) {
++        return this.preparing.then(() => {
++          const late = this.takePrepared();
++          return late ? this.signInInFrame({ auto, loginHint, nonce: late.nonce, app: late.app }) : this.startSignIn({ auto, loginHint });
++        });
++      }
++    }
++    this.prepared = null;
++    return this.startSignIn({ auto, loginHint });
++  }
++
++  async startSignIn({ auto, loginHint }) {
+     const { nonce } = await this.adapter.http.request("POST", "/auth/sign-in/start");
+     if (this.framed) return this.signInInFrame({ auto, loginHint, nonce });
+     this.rememberReturnUrl();
+@@ -167,9 +213,10 @@ class EntraAuth {
+   //   the button: MSAL loginPopup, a pop-up window (a click lets the browser open it) that closes on its own when the person
+   //               is already signed in to Microsoft. Cancelled → { outcome: "cancelled" }; a blocked pop-up throws.
+   // Both return to FRAME_REDIRECT_PATH. With a session the page reloads in place (JARC's normal startup, signed in).
+-  async signInInFrame({ auto, loginHint, nonce }) {
++  // app: MSAL already loaded (a prepared sign-in): then nothing before loginPopup waits.
++  async signInInFrame({ auto, loginHint, nonce, app: loaded = null }) {
+     if (loginHint) this.loginHint = loginHint;
+-    const app = await this.msalApp();
++    const app = loaded || await this.msalApp();
+     const request = { scopes: [...EntraAuth.SCOPES], nonce, redirectUri: new URL(EntraAuth.FRAME_REDIRECT_PATH, this.config.redirectUri).href };
+     if (this.loginHint) request.loginHint = this.loginHint;
+     else if (!auto) request.prompt = "select_account";
+-- 
+2.43.0
+
