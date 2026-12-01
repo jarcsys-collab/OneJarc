@@ -1,0 +1,256 @@
+From a478d86d164fee1492f3ed0fdc083f6ccb11d042 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 01:04:05 +0000
+Subject: [PATCH] feat(auth): sign in automatically when opened from OneJarc
+ (?sso=1)
+
+Opened from OneJarc with ?sso=1 (optionally &login_hint=<work email>) and
+no JARC session, the page starts the Microsoft sign-in by itself and
+without the account picker, so a person already signed in to Microsoft
+goes straight in. Microsoft still authenticates; the server checks are
+unchanged. The parameters leave the address bar at once (never restored
+after a redirect or sign-out) and a tab makes at most one automatic
+attempt until a sign-in succeeds. The Sign in with Microsoft button and
+the admin re-auth keep the account picker.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_012URQK2ry2BpnXtjAYDFw5V
+---
+ server/tests/entra-frontend.test.js | 84 +++++++++++++++++++++++++++++
+ server/tests/support/fake-msal.js   |  2 +-
+ site/assets/AppController.js        | 11 ++--
+ site/assets/EntraAuth.js            | 43 +++++++++++++--
+ 4 files changed, 131 insertions(+), 9 deletions(-)
+
+diff --git a/server/tests/entra-frontend.test.js b/server/tests/entra-frontend.test.js
+index 231ac43..4789028 100644
+--- a/server/tests/entra-frontend.test.js
++++ b/server/tests/entra-frontend.test.js
+@@ -142,6 +142,90 @@ describe("Sign-in", () => {
+   });
+ });
+ 
++describe("Opened from OneJarc (?sso=1)", () => {
++  const where = (p) => `${p.location.pathname}${p.location.search}${p.location.hash}`;
++  const lastLogin = (p) => p.msal.calls().filter((c) => c.call === "loginRedirect").at(-1);
++
++  test("no session: sign-in starts by itself, without the account picker; the parameters leave the address bar", async () => {
++    const p = page(browser(), "/?storage=resource&sso=1&login_hint=ana%40jarc.example");
++    const out = await p.prepare();
++    same([out.state, out.autoSignIn], ["signed-out", { loginHint: "ana@jarc.example" }]);
++    assert.equal(where(p), "/?storage=resource");
++    loginAs(p, "ana");
++    await out.entra.signIn({ auto: true, ...out.autoSignIn });
++    const login = lastLogin(p);
++    same([login.scopes, login.prompt, login.loginHint, login.hasNonce], [["openid", "profile", "email"], undefined, "ana@jarc.example", true]);
++    assert.equal(p.window.sessionStorage.getItem("jarc-auth-return"), "/?storage=resource", "the return address never brings ?sso back");
++  });
++
++  test("the round trip ends signed in, and the next open from OneJarc in the same tab may start again", async () => {
++    const b = browser();
++    const first = page(b, "/?storage=resource&sso=1");
++    const out = await first.prepare();
++    same(out.autoSignIn, {}, "no hint: Microsoft uses the account it already knows");
++    loginAs(first, "ana");
++    await out.entra.signIn({ auto: true, ...out.autoSignIn });
++    const back = page(b, first.navigations[0]);
++    const result = await back.prepare();
++    assert.equal(result.state, "signed-in");
++    assert.equal(where(back), "/?storage=resource");
++    assert.equal(b.session.getItem("jarc-auth-auto-tried"), null);
++  });
++
++  test("ONE attempt per tab: after a cancelled or failed Microsoft sign-in, ?sso=1 shows the normal sign-in page", async () => {
++    const b = browser();
++    const first = page(b, "/?storage=resource&sso=1");
++    const out = await first.prepare();
++    loginAs(first, "ana");
++    first.msal.setFailure("error");
++    await out.entra.signIn({ auto: true });
++    const back = page(b, first.navigations[0]);
++    assert.equal((await back.prepare()).state, "error");
++    back.msal.setFailure("none");
++    const again = page(b, "/?storage=resource&sso=1");
++    const second = await again.prepare();
++    same([second.state, second.autoSignIn], ["signed-out", undefined]);
++    assert.equal(where(again), "/?storage=resource");
++  });
++
++  test("a valid session: no Microsoft at all, the parameters are still removed", async () => {
++    const { b } = await signedIn("ana");
++    const p = page(b, "/?storage=resource&sso=1&login_hint=ana%40jarc.example");
++    const out = await p.prepare();
++    same([out.state, out.autoSignIn], ["signed-in", undefined]);
++    assert.equal(where(p), "/?storage=resource");
++    assert.equal(p.navigations.length, 0);
++  });
++
++  test("only ?sso=1 starts sign-in; a bad login_hint is dropped, never passed to Microsoft", async () => {
++    for (const url of ["/?storage=resource&sso=0", "/?storage=resource&sso=true", "/?storage=resource&login_hint=ana%40jarc.example"]) {
++      const p = page(browser(), url);
++      const out = await p.prepare();
++      assert.equal(out.autoSignIn, undefined, url);
++      assert.equal(where(p), "/?storage=resource", url);
++    }
++    const p = page(browser(), "/?storage=resource&sso=1&login_hint=not%20an%20email");
++    same((await p.prepare()).autoSignIn, {});
++  });
++
++  test("SIGN-OUT: coming back from Microsoft sign-out never signs in again by itself", async () => {
++    const { b, back } = await signedIn("ana");
++    const out = await back.prepare();
++    await out.entra.signOut();
++    const returned = page(b, "/");
++    const after = await returned.prepare();
++    same([after.state, after.autoSignIn], ["signed-out", undefined]);
++  });
++
++  test("the \"Sign in with Microsoft\" button still offers the account picker", async () => {
++    const p = page(browser(), "/?storage=resource&sso=1");
++    const out = await p.prepare();
++    loginAs(p, "ana");
++    await out.entra.signIn();
++    same([lastLogin(p).prompt, lastLogin(p).loginHint], ["select_account", undefined]);
++  });
++});
++
+ describe("Requests, errors and sessions", () => {
+   test("the CSRF token is never sent to another origin", async () => {
+     const { back } = await signedIn("ana");
+diff --git a/server/tests/support/fake-msal.js b/server/tests/support/fake-msal.js
+index 9e48f25..5a3852d 100644
+--- a/server/tests/support/fake-msal.js
++++ b/server/tests/support/fake-msal.js
+@@ -31,7 +31,7 @@
+     }
+     async loginRedirect(request) {
+       const person = read("fake-msal-next-login", null);
+-      log({ call: "loginRedirect", scopes: request.scopes, prompt: request.prompt, hasNonce: typeof request.nonce === "string" && request.nonce.length >= 32 });
++      log({ call: "loginRedirect", scopes: request.scopes, prompt: request.prompt, loginHint: request.loginHint, hasNonce: typeof request.nonce === "string" && request.nonce.length >= 32 });
+       if (person) write("fake-msal-pending", { person, nonce: request.nonce });
+       window.location.assign(`${this.config.auth.redirectUri}#code=fake-code&state=fake-state`);
+     }
+diff --git a/site/assets/AppController.js b/site/assets/AppController.js
+index 1d462b5..b657796 100644
+--- a/site/assets/AppController.js
++++ b/site/assets/AppController.js
+@@ -106,7 +106,12 @@ class AppController {
+         // A refused account: every board copy saved in this browser goes. Other gates (signed out, expired) keep them for this
+         // person; whoever signs in next only ever reads their own, after the others are deleted (BoardCache.prepare).
+         if (signIn.state === "denied" && typeof BoardCache === "function") BoardCache.clearAll();
+-        if (signIn.state !== "signed-in") { this.showEntraGate(signIn.state, { claim: Boolean(signIn.me?.accountManagement?.canClaimSuperAdmin) }); return; }
++        if (signIn.state !== "signed-in") {
++          this.showEntraGate(signIn.state, { claim: Boolean(signIn.me?.accountManagement?.canClaimSuperAdmin) });
++          // Opened from OneJarc (?sso=1) without a JARC session: go straight to Microsoft, which already knows the person.
++          if (signIn.autoSignIn) this.entraSignIn({ auto: true, ...signIn.autoSignIn });
++          return;
++        }
+         this.auth = new EntraSession(signIn.entra, signIn.me);
+         // Saved copies of boards (BoardCache): only now that the server has confirmed who this is, and only theirs.
+         this.boardCache = typeof BoardCache === "function" ? BoardCache.forScope(signIn.me?.user?.id) : null;
+@@ -632,9 +637,9 @@ class AppController {
+   // A gate means the person's session ended: search results, recents and filters of the Command Center are dropped
+   // before the gate shows, so the next person at this computer can't open them.
+   showEntraGate(state, options = {}) { this.entraGate = state; this.command?.reset(); this.fabric?.forget(); this.employees?.forget(); this.clearModuleReturn?.(); this.navOpen = false; this.applyNav(); this.view.renderEntraGate(state, this.model, options); }
+-  entraSignIn() {
++  entraSignIn(options) {
+     this.view.renderEntraGate(this.entraGate || "signed-out", this.model, { busy: true });
+-    this.entra.signIn().catch(() => this.showEntraGate("error", { message: "Microsoft sign-in couldn't start. Check your connection, then try again." }));
++    this.entra.signIn(options).catch(() => this.showEntraGate("error", { message: "Microsoft sign-in couldn't start. Check your connection, then try again." }));
+   }
+   // P4-0: a sensitive administrator write answered 403 REAUTH_REQUIRED (the JARC.Admin sign-in is too old). The session stays
+   // valid, so nothing is closed: one toast at a time offers "Sign in again" (the usual Microsoft sign-in, which comes back to this
+diff --git a/site/assets/EntraAuth.js b/site/assets/EntraAuth.js
+index 03e0f77..9e461f0 100644
+--- a/site/assets/EntraAuth.js
++++ b/site/assets/EntraAuth.js
+@@ -18,6 +18,9 @@ class EntraAuth {
+   static RETURN_KEY = "jarc-auth-return";          // where to come back to after Microsoft (path + query)
+   static SIGNED_OUT_KEY = "jarc-auth-signed-out";  // set before a Microsoft sign-out redirect
+   static SCOPES = Object.freeze(["openid", "profile", "email"]);
++  static AUTO_SIGN_IN_PARAM = "sso";               // ?sso=1: opened from OneJarc, start Microsoft sign-in by itself
++  static AUTO_TRIED_KEY = "jarc-auth-auto-tried";  // this tab already made its automatic attempt
++  static LOGIN_HINT = /^[^\s@]{1,64}@[^\s@]{1,189}$/;
+ 
+   constructor(config, adapter, { location = window.location, history = window.history, session = window.sessionStorage } = {}) {
+     this.config = config;
+@@ -96,13 +99,40 @@ class EntraAuth {
+     try { this.session.setItem(EntraAuth.RETURN_KEY, `${this.location.pathname}${this.location.search}`); } catch { /* best effort */ }
+   }
+ 
++  // Opened from OneJarc (?sso=1, optionally &login_hint=<work email>): the person is already signed in to Microsoft there,
++  // so sign-in starts by itself and without the account picker. Microsoft still decides who this is; the hint only
++  // suggests an account. Both parameters leave the address bar at once, so a redirect or a sign-out never brings them
++  // back, and a tab makes at most one automatic attempt until a sign-in succeeds (no loop if Microsoft asks for input
++  // or the person cancels). Returns { loginHint? } when sign-in should start by itself, otherwise null.
++  takeAutoSignInRequest() {
++    let params;
++    try { params = new URLSearchParams(this.location.search); } catch { return null; }
++    if (!params.has(EntraAuth.AUTO_SIGN_IN_PARAM) && !params.has("login_hint")) return null;
++    const wanted = params.get(EntraAuth.AUTO_SIGN_IN_PARAM) === "1";
++    const hint = (params.get("login_hint") || "").trim();
++    params.delete(EntraAuth.AUTO_SIGN_IN_PARAM);
++    params.delete("login_hint");
++    const query = params.toString();
++    this.history.replaceState(null, "", `${this.location.pathname}${query ? `?${query}` : ""}${this.location.hash || ""}`);
++    if (!wanted) return null;
++    try {
++      if (this.session.getItem(EntraAuth.AUTO_TRIED_KEY) === "1") return null;
++      this.session.setItem(EntraAuth.AUTO_TRIED_KEY, "1");
++    } catch { return null; } // no session storage: can't guarantee a single attempt, so don't start one
++    return EntraAuth.LOGIN_HINT.test(hint) ? { loginHint: hint } : {};
++  }
++
+   // Microsoft's sign-in page (organizational accounts of the configured tenant only), with a server-issued nonce.
+-  async signIn() {
++  // "Sign in with Microsoft" lets the person pick an account; an automatic sign-in from OneJarc doesn't ask.
++  async signIn({ auto = false, loginHint } = {}) {
+     const { nonce } = await this.adapter.http.request("POST", "/auth/sign-in/start");
+     this.rememberReturnUrl();
+     const app = await this.msalApp();
+     await app.handleRedirectPromise(); // clears any interaction left over from an earlier attempt
+-    return app.loginRedirect({ scopes: [...EntraAuth.SCOPES], nonce, prompt: "select_account" });
++    const request = { scopes: [...EntraAuth.SCOPES], nonce };
++    if (!auto) request.prompt = "select_account";
++    else if (loginHint) request.loginHint = loginHint;
++    return app.loginRedirect(request);
+   }
+ 
+   // Finishes a sign-in after Microsoft's redirect: the ID token goes to the server once, then MSAL's cache is cleared.
+@@ -114,7 +144,9 @@ class EntraAuth {
+     const idToken = result?.idToken;
+     try { await app.clearCache?.(); } catch { /* best effort: the session cookie is what JARC uses from now on */ }
+     if (!idToken) return null;
+-    return this.adapter.http.request("POST", "/auth/session", JSON.stringify({ idToken }));
++    const session = await this.adapter.http.request("POST", "/auth/session", JSON.stringify({ idToken }));
++    try { this.session.removeItem(EntraAuth.AUTO_TRIED_KEY); } catch { /* best effort */ } // a later open from OneJarc may start again
++    return session;
+   }
+ 
+   // Ends the JARC session, then signs out of Microsoft and returns to JARC's sign-in page in the same storage mode.
+@@ -133,11 +165,12 @@ class EntraAuth {
+     const config = await adapter.http.request("GET", "/auth/config");
+     if (config?.mode !== "entra") return { mode: "dev" };
+     const entra = new EntraAuth(config, adapter);
+-    let session = null;
++    let session = null, autoSignIn = null;
+     try {
+       if (EntraAuth.isRedirectResponse(entra.location)) session = await entra.completeSignIn();
+       else {
+         if (entra.returningFromSignOut()) entra.restoreReturnUrl(); // back from Microsoft sign-out: restore ?storage=…
++        autoSignIn = entra.takeAutoSignInRequest(); // opened from OneJarc (?sso=1): used only if there's no session
+         session = await adapter.http.request("GET", "/auth/session");
+       }
+     } catch (error) {
+@@ -146,7 +179,7 @@ class EntraAuth {
+       if (error.code === StorageError.CODES.ACCOUNT_DISABLED || error.code === StorageError.CODES.FORBIDDEN) return { mode: "entra", entra, state: "denied" };
+       if (error.code !== StorageError.CODES.UNAUTHENTICATED) throw error;
+     }
+-    if (!session) return { mode: "entra", entra, state: "signed-out" };
++    if (!session) return autoSignIn ? { mode: "entra", entra, state: "signed-out", autoSignIn } : { mode: "entra", entra, state: "signed-out" };
+     adapter.useCsrfToken(session.csrfToken);
+     adapter.setAccount(session.user.id);
+     // Account Management enforced: a pending account waits for approval (no workspace data is requested).
+-- 
+2.43.0
+
