@@ -1,6 +1,7 @@
-// OneJarc — check the Microsoft (Entra ID) sign-in token sent by the browser.
+// Check the Microsoft (Entra ID) access token a JARC web app sends to an n8n webhook,
+// e.g. Juno's chat webhook (juno-ai-ui sends `Authorization: Bearer <token>`).
 //
-// Where: an n8n Code node placed right after every OneJarc Webhook node.
+// Where: an n8n Code node placed right after the Webhook node.
 // Mode:  "Run Once for All Items", language JavaScript.
 // Output: the original webhook item, plus an `auth` object:
 //   { ok: true,  oid, email, name, roles: ['user' | 'admin', ...] }
@@ -8,11 +9,13 @@
 // Follow it with an IF node on {{ $json.auth.ok }}; the false branch goes to a
 // "Respond to Webhook" node that returns HTTP 401. See n8n/README.md.
 //
-// Fill in the two IDs from the OneJarc app registration (Entra admin centre,
-// App registrations > OneJarc > Overview). They are public IDs, not secrets.
+// Fill in the two IDs from the calling app's registration (Entra admin centre,
+// App registrations > Juno > Overview, for Juno). They are public IDs, not secrets.
+// The token must be for that app's API (aud = its client ID) with the
+// access_as_user scope, from JARC's tenant.
 
 const TENANT_ID = 'PASTE_DIRECTORY_TENANT_ID';
-const ONEJARC_CLIENT_ID = 'PASTE_APPLICATION_CLIENT_ID';
+const API_CLIENT_ID = 'PASTE_APPLICATION_CLIENT_ID';
 const REQUIRED_SCOPE = 'access_as_user';
 
 const CLOCK_SKEW_SECONDS = 120;
@@ -71,12 +74,12 @@ const check = async (headers) => {
     `https://login.microsoftonline.com/${TENANT_ID}/v2.0`,
     `https://sts.windows.net/${TENANT_ID}/`
   ];
-  const audiences = [ONEJARC_CLIENT_ID, `api://${ONEJARC_CLIENT_ID}`];
+  const audiences = [API_CLIENT_ID, `api://${API_CLIENT_ID}`];
   const scopes = String(claims.scp || '').split(' ');
 
   if (claims.tid !== TENANT_ID || !issuers.includes(claims.iss)) return { ok: false, reason: 'Token is not from the JARC tenant.' };
-  if (!audiences.includes(claims.aud)) return { ok: false, reason: 'Token is not meant for OneJarc.' };
-  if (!scopes.includes(REQUIRED_SCOPE)) return { ok: false, reason: 'Token lacks the OneJarc scope.' };
+  if (!audiences.includes(claims.aud)) return { ok: false, reason: 'Token is not meant for this app.' };
+  if (!scopes.includes(REQUIRED_SCOPE)) return { ok: false, reason: 'Token lacks the access_as_user scope.' };
   if (typeof claims.exp !== 'number' || claims.exp < now - CLOCK_SKEW_SECONDS) return { ok: false, reason: 'Token has expired.' };
   if (typeof claims.nbf === 'number' && claims.nbf > now + CLOCK_SKEW_SECONDS) return { ok: false, reason: 'Token is not valid yet.' };
 

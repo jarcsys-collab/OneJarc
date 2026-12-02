@@ -1,13 +1,17 @@
-# OneJarc n8n workflows
+# n8n workflows for JARC web apps
 
-These files are for the n8n workflows behind OneJarc. They are **not** part of the
-website and are not published by the Pages workflow (only `site/` is).
+These files are for n8n workflows that JARC's web apps call. They are **not**
+part of any website and are not published.
+
+Now used by **Juno's chat** (`juno-ai-ui` sends each chat message to the
+`/webhook/chat` webhook with `Authorization: Bearer <Microsoft token>`). The new
+OneJarc on Railway no longer uses n8n.
 
 ## `verify-entra-token.js`: Microsoft sign-in check
 
-Every OneJarc webhook must run this check first, so that only signed-in JARC
-users get answers, and the user's email and role come from Microsoft rather
-than from whatever the browser sends.
+Every webhook a browser app calls must run this check first, so that only
+signed-in JARC users get answers, and the user's email and role come from
+Microsoft rather than from whatever the browser sends.
 
 ### 0. Test that your n8n allows it (once, about 10 seconds)
 
@@ -31,15 +35,16 @@ report back: the check needs a different approach on your n8n plan.
 
 ### 1. Fill in the IDs
 
-At the top of `verify-entra-token.js`, set `TENANT_ID` and `ONEJARC_CLIENT_ID`
-from Entra admin centre > App registrations > OneJarc > Overview
-("Directory (tenant) ID" and "Application (client) ID"). These are public IDs,
-not secrets.
+At the top of `verify-entra-token.js`, set `TENANT_ID` and `API_CLIENT_ID`
+from Entra admin centre > App registrations > the calling app (for Juno: the
+Juno registration) > Overview ("Directory (tenant) ID" and "Application
+(client) ID"). They must be the same IDs as in that app's settings (Juno:
+`juno-config.json`). These are public IDs, not secrets.
 
 ### 2. Wire it into each webhook workflow
 
-Do this for `get-tools`, `get-tool-creds`, `create-tool`, and every new
-management webhook:
+Do this for Juno's chat workflow (`/webhook/chat`), and for any other webhook
+a browser app calls:
 
 ```
 Webhook ──► Code: Verify Microsoft token ──► IF {{ $json.auth.ok }} is true
@@ -49,8 +54,10 @@ Webhook ──► Code: Verify Microsoft token ──► IF {{ $json.auth.ok }} 
 
 1. **Webhook node**
    - Respond: "Using 'Respond to Webhook' node".
-   - Options > Allowed Origins (CORS): OneJarc's address, for example
-     `https://jarcsys-collab.github.io`.
+   - Options > Allowed Origins (CORS): the calling app's origin only, for
+     example Juno's `https://jarcsys-collab.github.io` (scheme and host, no
+     path). The browser's preflight must allow the `Authorization` and
+     `Content-Type` headers.
 2. **Code node** ("Verify Microsoft token"): mode "Run Once for All Items",
    paste the whole file.
 3. **IF node**: condition Boolean `{{ $json.auth.ok }}` is true.
@@ -67,15 +74,16 @@ Webhook ──► Code: Verify Microsoft token ──► IF {{ $json.auth.ok }} 
 
 ### 3. Test it
 
-Until OneJarc sends the token, calls from the current site will get 401. So
-switch the existing webhooks over only when the new OneJarc login is deployed.
-To try it earlier, duplicate a workflow under a new webhook path (for example
-`get-tools-sso`) and test there.
+Until the app sends the token, its calls will get 401. So switch Juno's live
+chat webhook over at the same time as the new Juno (Microsoft sign-in) is
+published. To try it earlier, duplicate the workflow under a new webhook path
+(for example `chat-sso`), point a test copy of `juno-config.json` at it, and
+test there.
 
 | Test | Expected |
 |---|---|
 | No `Authorization` header | 401, reason "Missing or malformed Authorization header." |
-| Token from a JARC account signed in to OneJarc | Passes; `auth.email` is the JARC email |
+| A chat message from Juno, signed in with a JARC account | Passes; `auth.email` is the JARC email |
 | Expired token (older than about 1 hour) | 401, reason "Token has expired." |
 | Non-admin calls an admin webhook | 403 |
 
