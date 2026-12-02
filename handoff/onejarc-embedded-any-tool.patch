@@ -1,0 +1,82 @@
+From 7016144f7e64e176fa07c7f82d578170229c3a42 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 2 Dec 2026 08:30:03 +0000
+Subject: [PATCH] fix(admin): let any tool open Embedded, not only Power BI
+
+The tool editor offered "Embedded / iFrame" only for Power BI and reset
+Embedded to New tab when the category changed away from Power BI. Apps
+that sign in inside OneJarc's frame and allow OneJarc to frame them (Juno)
+need it too. The server and launch-tool.js already accept embedded for
+every tool. Choosing Power BI still switches to Embedded. Logged as B11 in
+PATCHES.md.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_012URQK2ry2BpnXtjAYDFw5V
+---
+ PATCHES.md                    | 18 ++++++++++++++++++
+ site/assets/index-D3Sf9OYN.js |  6 +++---
+ 2 files changed, 21 insertions(+), 3 deletions(-)
+
+diff --git a/PATCHES.md b/PATCHES.md
+index 3f108d5..f14ca97 100644
+--- a/PATCHES.md
++++ b/PATCHES.md
+@@ -249,6 +249,24 @@ BEFORE `credentials: "omit",` → AFTER `credentials: "same-origin",`
+ BEFORE `loadRuntimeConfig(window.location.href).then(() => {`
+ AFTER `loadRuntimeConfig(document.baseURI).then(() => {`
+ 
++### B11. Any tool can open Embedded (not only Power BI)
++- **Region:** `//#region src/views/admin` tool editor (`CatalogToolEditor`: `update`, the `catalog-openBehavior` select and its help text)
++- **Lines:** B:31646, B:31875, B:31884
++- **Reason:** Apps such as Juno sign in inside OneJarc's frame and allow OneJarc to frame them, so admins must be able to choose Embedded for them. The server and `launch-tool.js` already accept `embedded` for every tool; only the form limited it to Power BI. Choosing Power BI still switches the tool to Embedded. Leaving Power BI no longer resets Embedded to New tab.
++
++BEFORE
++```js
++...(key === "category" ? {openBehavior: String(value ?? "").trim().toLowerCase() === "power bi" ? "embedded" : current.openBehavior === "embedded" ? "new-tab" : current.openBehavior} : {})
++options: isPowerBI ? ["embedded", "new-tab", "same-tab"] : ["new-tab", "same-tab"],
++"Open application in: choose a new tab, the current tab, or the embedded viewer for Power BI."
++```
++AFTER
++```js
++...(key === "category" && String(value ?? "").trim().toLowerCase() === "power bi" ? {openBehavior: "embedded"} : {})
++options: isPowerBI ? ["embedded", "new-tab", "same-tab"] : ["new-tab", "same-tab", "embedded"],
++"Open application in: choose a new tab, the current tab, or Embedded to open it inside OneJarc. Embedded works only for apps that allow OneJarc to frame them; Power BI always opens embedded."
++```
++
+ ### Not changed (intentional)
+ - B:10020 / B:10053: the dead `apiBaseUrl` in the `staging` profile, which `validateBackendConfig` requires (now `https://onejarc.invalid/api`, see R2). It is never fetched, because chat uses `chatWebhookUrl`. Remove it in the rebuild.
+ - B:70: `fetchOpts.credentials = "omit"` belongs to Vite's modulepreload polyfill and applies only to `<link rel="modulepreload" crossorigin="anonymous">`, which this page does not use.
+diff --git a/site/assets/index-D3Sf9OYN.js b/site/assets/index-D3Sf9OYN.js
+index c3880f2..52631a0 100644
+--- a/site/assets/index-D3Sf9OYN.js
++++ b/site/assets/index-D3Sf9OYN.js
+@@ -31643,7 +31643,7 @@ function CatalogEditor({ entry, onClose, onSaved }) {
+ 		setDefinition((current) => ({
+ 			...current,
+ 			[key]: value,
+-            ...(key === "category" ? {openBehavior: String(value ?? "").trim().toLowerCase() === "power bi" ? "embedded" : current.openBehavior === "embedded" ? "new-tab" : current.openBehavior} : {})
++            ...(key === "category" && String(value ?? "").trim().toLowerCase() === "power bi" ? {openBehavior: "embedded"} : {})
+ 		}));
+ 		setDirty(true);
+ 		setErrors((current) => ({
+@@ -31872,7 +31872,7 @@ function CatalogEditor({ entry, onClose, onSaved }) {
+ 												id: "catalog-openBehavior",
+ 												label: "Open application in",
+ 												value: definition.openBehavior,
+-												options: isPowerBI ? ["embedded", "new-tab", "same-tab"] : ["new-tab", "same-tab"],
++												options: isPowerBI ? ["embedded", "new-tab", "same-tab"] : ["new-tab", "same-tab", "embedded"],
+ 												labels: {
+ 													"new-tab": "New tab",
+ 													"same-tab": "Current tab",
+@@ -31881,7 +31881,7 @@ function CatalogEditor({ entry, onClose, onSaved }) {
+ 												onChange: (value) => update("openBehavior", value),
+ 												error: errors.openBehavior
+ 											}),
+-											(0, import_jsx_runtime.jsx)("p",{className:"sm:col-span-2 text-xs leading-5 text-muted-foreground",children:"Open application in: choose a new tab, the current tab, or the embedded viewer for Power BI."}),
++											(0, import_jsx_runtime.jsx)("p",{className:"sm:col-span-2 text-xs leading-5 text-muted-foreground",children:"Open application in: choose a new tab, the current tab, or Embedded to open it inside OneJarc. Embedded works only for apps that allow OneJarc to frame them; Power BI always opens embedded."}),
+                                             field("applicationUrl", definition.demoPreview ? "Application URL (optional for this demo)" : "Application URL *", "https://tools.your-company.example"),
+                                             isPowerBI && (0, import_jsx_runtime.jsxs)("section", {
+                                                 className: "sm:col-span-2 min-w-0 rounded-xl border border-border bg-card p-4 space-y-4",
+-- 
+2.43.0
+
