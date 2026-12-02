@@ -1,0 +1,39 @@
+From 2b00d5838ea44998c743800c0e5cffe35e1cc6b6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 2 Dec 2026 01:49:25 +0000
+Subject: [PATCH] fix(server): check the public allow-list on the resolved path
+
+An encoded slash let a request name a public folder and then step out of
+it: /Views/..%2fserver.js decoded to Views/../server.js, passed the
+first-segment check (Views) and served server.js (likewise package.json
+and .git). The first segment is now taken from the resolved path, so only
+files inside the public folders can be served. Found by the local check
+before deploying.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_012URQK2ry2BpnXtjAYDFw5V
+---
+ server.js | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/server.js b/server.js
+index 6fe27e0..db870d3 100644
+--- a/server.js
++++ b/server.js
+@@ -54,9 +54,11 @@ function createServer({ frameAncestorsValue = process.env.FRAME_ANCESTORS || ""
+ 
+     let rel = pathname.replace(/^\/+/, "");
+     if (rel === "" || rel.endsWith("/")) rel += "index.html";
+-    const first = rel.split("/")[0];
++    // The allow-list is checked on the RESOLVED path: "/Views/..%2fserver.js" decodes to "Views/../server.js", whose first
++    // segment looks public but which resolves to server.js.
+     const file = path.resolve(ROOT, rel);
+-    if (!PUBLIC.has(first) || !file.startsWith(ROOT + path.sep)) return send(res, 404, "Not found");
++    const first = path.relative(ROOT, file).split(path.sep)[0];
++    if (!file.startsWith(ROOT + path.sep) || !PUBLIC.has(first)) return send(res, 404, "Not found");
+ 
+     fs.stat(file, (error, stat) => {
+       if (error) return send(res, 404, "Not found");
+-- 
+2.43.0
+
