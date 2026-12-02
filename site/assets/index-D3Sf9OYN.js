@@ -31643,7 +31643,7 @@ function CatalogEditor({ entry, onClose, onSaved }) {
 		setDefinition((current) => ({
 			...current,
 			[key]: value,
-            ...(key === "category" ? {openBehavior: String(value ?? "").trim().toLowerCase() === "power bi" ? "embedded" : current.openBehavior === "embedded" ? "new-tab" : current.openBehavior} : {})
+            ...(key === "category" && String(value ?? "").trim().toLowerCase() === "power bi" ? {openBehavior: "embedded"} : {})
 		}));
 		setDirty(true);
 		setErrors((current) => ({
@@ -31872,7 +31872,7 @@ function CatalogEditor({ entry, onClose, onSaved }) {
 												id: "catalog-openBehavior",
 												label: "Open application in",
 												value: definition.openBehavior,
-												options: isPowerBI ? ["embedded", "new-tab", "same-tab"] : ["new-tab", "same-tab"],
+												options: isPowerBI ? ["embedded", "new-tab", "same-tab"] : ["new-tab", "same-tab", "embedded"],
 												labels: {
 													"new-tab": "New tab",
 													"same-tab": "Current tab",
@@ -31881,7 +31881,7 @@ function CatalogEditor({ entry, onClose, onSaved }) {
 												onChange: (value) => update("openBehavior", value),
 												error: errors.openBehavior
 											}),
-											(0, import_jsx_runtime.jsx)("p",{className:"sm:col-span-2 text-xs leading-5 text-muted-foreground",children:"Open application in: choose a new tab, the current tab, or the embedded viewer for Power BI."}),
+											(0, import_jsx_runtime.jsx)("p",{className:"sm:col-span-2 text-xs leading-5 text-muted-foreground",children:"Open application in: choose a new tab, the current tab, or Embedded to open it inside OneJarc. Embedded works only for apps that allow OneJarc to frame them; Power BI always opens embedded."}),
                                             field("applicationUrl", definition.demoPreview ? "Application URL (optional for this demo)" : "Application URL *", "https://tools.your-company.example"),
                                             isPowerBI && (0, import_jsx_runtime.jsxs)("section", {
                                                 className: "sm:col-span-2 min-w-0 rounded-xl border border-border bg-card p-4 space-y-4",

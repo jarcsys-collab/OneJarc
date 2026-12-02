@@ -249,6 +249,24 @@ BEFORE `credentials: "omit",` → AFTER `credentials: "same-origin",`
 BEFORE `loadRuntimeConfig(window.location.href).then(() => {`
 AFTER `loadRuntimeConfig(document.baseURI).then(() => {`
 
+### B11. Any tool can open Embedded (not only Power BI)
+- **Region:** `//#region src/views/admin` tool editor (`CatalogToolEditor`: `update`, the `catalog-openBehavior` select and its help text)
+- **Lines:** B:31646, B:31875, B:31884
+- **Reason:** Apps such as Juno sign in inside OneJarc's frame and allow OneJarc to frame them, so admins must be able to choose Embedded for them. The server and `launch-tool.js` already accept `embedded` for every tool; only the form limited it to Power BI. Choosing Power BI still switches the tool to Embedded. Leaving Power BI no longer resets Embedded to New tab.
+
+BEFORE
+```js
+...(key === "category" ? {openBehavior: String(value ?? "").trim().toLowerCase() === "power bi" ? "embedded" : current.openBehavior === "embedded" ? "new-tab" : current.openBehavior} : {})
+options: isPowerBI ? ["embedded", "new-tab", "same-tab"] : ["new-tab", "same-tab"],
+"Open application in: choose a new tab, the current tab, or the embedded viewer for Power BI."
+```
+AFTER
+```js
+...(key === "category" && String(value ?? "").trim().toLowerCase() === "power bi" ? {openBehavior: "embedded"} : {})
+options: isPowerBI ? ["embedded", "new-tab", "same-tab"] : ["new-tab", "same-tab", "embedded"],
+"Open application in: choose a new tab, the current tab, or Embedded to open it inside OneJarc. Embedded works only for apps that allow OneJarc to frame them; Power BI always opens embedded."
+```
+
 ### Not changed (intentional)
 - B:10020 / B:10053: the dead `apiBaseUrl` in the `staging` profile, which `validateBackendConfig` requires (now `https://onejarc.invalid/api`, see R2). It is never fetched, because chat uses `chatWebhookUrl`. Remove it in the rebuild.
 - B:70: `fetchOpts.credentials = "omit"` belongs to Vite's modulepreload polyfill and applies only to `<link rel="modulepreload" crossorigin="anonymous">`, which this page does not use.
