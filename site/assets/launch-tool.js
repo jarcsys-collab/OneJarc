@@ -4,7 +4,7 @@
  * (POST /api/tools/launch) and opens the URL it returns:
  *   - openBehavior "new-tab":  a new browser tab (falls back to the viewer if pop-ups are blocked)
  *   - openBehavior "same-tab": this tab
- *   - otherwise ("embedded"):  the full-screen viewer below
+ *   - otherwise ("embedded"):  the viewer below, in OneJarc's content area
  * Power BI reports come back as their secure-embed URL and open in the viewer
  * with the user's own Power BI sign-in. See PATCHES.md.
  */
@@ -128,7 +128,10 @@ function createViewerShell(toolName, externalUrl) {
     background: 'var(--card, #15191d)',
     borderBottom: '1px solid var(--border, rgba(255,255,255,.09))',
     color: 'var(--foreground, #f3f8f8)',
-    font: '600 14px/1.2 inherit'
+    fontFamily: 'inherit',
+    fontSize: '14px',
+    fontWeight: '600',
+    lineHeight: '1.2'
   });
 
   const title = document.createElement('span');
@@ -225,6 +228,9 @@ function buttonStyle() {
     color: 'var(--foreground, #f3f8f8)',
     padding: '6px 12px',
     cursor: 'pointer',
-    font: '500 13px/1.2 inherit'
+    fontFamily: 'inherit',
+    fontSize: '13px',
+    fontWeight: '500',
+    lineHeight: '1.2'
   };
 }
