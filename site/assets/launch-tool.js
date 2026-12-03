@@ -66,41 +66,77 @@ function openInNewTab(targetUrl, toolName) {
   tab.location.href = targetUrl;
 }
 
-function createViewerShell(toolName, externalUrl) {
-  const existing = document.getElementById('onejarc-embedded-tool-viewer');
-  if (existing) existing.remove();
+// The embedded viewer opens in OneJarc's content area: right of the sidebar and below the top bar, which both stay in place
+// and usable. React owns the page, so the viewer is its own fixed layer laid exactly over that area (nothing is inserted
+// into React's DOM). It follows the area when the window resizes or the sidebar collapses. Choosing anything in OneJarc's
+// sidebar, or searching from the top bar, closes it. On a page without that layout it covers the window, as before.
+const VIEWER_ID = 'onejarc-embedded-tool-viewer';
+let closeCurrentViewer = null;
 
-  const overlay = document.createElement('div');
-  overlay.id = 'onejarc-embedded-tool-viewer';
-  Object.assign(overlay.style, {
+function contentArea() {
+  const inset = document.querySelector('[data-slot="sidebar-inset"]');
+  if (!inset) return null;
+  return { inset, header: inset.querySelector(':scope > header') };
+}
+
+function placeViewer(viewer) {
+  const area = contentArea();
+  if (!area) {
+    Object.assign(viewer.style, { top: '0', left: '0', width: '100vw', height: '100vh' });
+    return;
+  }
+  const rect = area.inset.getBoundingClientRect();
+  const top = Math.max(0, area.header ? area.header.getBoundingClientRect().bottom : rect.top);
+  Object.assign(viewer.style, {
+    top: `${top}px`,
+    left: `${Math.max(0, rect.left)}px`,
+    width: `${Math.max(0, rect.width)}px`,
+    height: `${Math.max(0, window.innerHeight - top)}px`
+  });
+}
+
+export function closeEmbeddedTool() {
+  if (closeCurrentViewer) closeCurrentViewer();
+}
+
+function createViewerShell(toolName, externalUrl) {
+  closeEmbeddedTool();
+  document.getElementById(VIEWER_ID)?.remove();
+
+  const viewer = document.createElement('section');
+  viewer.id = VIEWER_ID;
+  viewer.setAttribute('aria-label', toolName || 'OneJARC Tool');
+  Object.assign(viewer.style, {
     position: 'fixed',
-    inset: '0',
-    zIndex: '99999',
-    background: '#0b0f14',
+    boxSizing: 'border-box',
+    zIndex: '20', // above the page content, below OneJarc's top bar (z-30), its menus and the mobile sidebar (z-50)
     display: 'flex',
-    flexDirection: 'column'
+    flexDirection: 'column',
+    background: 'var(--background, #0b0e10)',
+    borderLeft: '1px solid var(--border, rgba(255,255,255,.09))'
   });
 
-  const header = document.createElement('div');
-  Object.assign(header.style, {
-    height: '56px',
-    minHeight: '56px',
+  const bar = document.createElement('div');
+  Object.assign(bar.style, {
+    height: '48px',
+    minHeight: '48px',
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: '12px',
     padding: '0 16px',
-    background: '#111820',
-    borderBottom: '1px solid rgba(255,255,255,.10)',
-    color: '#fff',
-    fontFamily: 'system-ui, sans-serif'
+    background: 'var(--card, #15191d)',
+    borderBottom: '1px solid var(--border, rgba(255,255,255,.09))',
+    color: 'var(--foreground, #f3f8f8)',
+    font: '600 14px/1.2 inherit'
   });
 
-  const title = document.createElement('strong');
+  const title = document.createElement('span');
   title.textContent = toolName || 'OneJARC Tool';
+  Object.assign(title.style, { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' });
 
   const actions = document.createElement('div');
-  Object.assign(actions.style, { display: 'flex', gap: '8px' });
+  Object.assign(actions.style, { display: 'flex', gap: '8px', flexShrink: '0' });
 
   if (externalUrl) {
     const openExternal = document.createElement('button');
@@ -115,18 +151,55 @@ function createViewerShell(toolName, externalUrl) {
   close.type = 'button';
   close.textContent = 'Close';
   Object.assign(close.style, buttonStyle());
-  close.addEventListener('click', () => overlay.remove());
+  close.addEventListener('click', () => closeEmbeddedTool());
 
   actions.appendChild(close);
-  header.append(title, actions);
-  overlay.appendChild(header);
-  document.body.appendChild(overlay);
+  bar.append(title, actions);
+  viewer.appendChild(bar);
+  document.body.appendChild(viewer);
 
-  return overlay;
+  // Keep it on OneJarc's content area.
+  const place = () => placeViewer(viewer);
+  place();
+  const area = contentArea();
+  const resizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(place) : null;
+  if (resizeObserver && area) {
+    resizeObserver.observe(area.inset);
+    if (area.header) resizeObserver.observe(area.header);
+  }
+  window.addEventListener('resize', place);
+  // The sidebar can slide without resizing the content area for a moment: follow its animation.
+  const sidebarMoved = () => window.requestAnimationFrame(place);
+  document.addEventListener('transitionend', sidebarMoved, true);
+
+  // Leaving the tool: a choice in OneJarc's sidebar (not its collapse rail), or a search from the top bar.
+  const onClick = (event) => {
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target || viewer.contains(target)) return;
+    if (target.closest('[data-slot="sidebar"]') && target.closest('a, button') && !target.closest('[data-sidebar="rail"]')) closeEmbeddedTool();
+  };
+  const onKeyDown = (event) => {
+    const target = event.target instanceof Element ? event.target : null;
+    if (event.key === 'Enter' && target && target.closest('[data-slot="sidebar-inset"] > header') && target.matches('input, textarea')) closeEmbeddedTool();
+  };
+  document.addEventListener('click', onClick, true);
+  document.addEventListener('keydown', onKeyDown, true);
+
+  closeCurrentViewer = () => {
+    closeCurrentViewer = null;
+    resizeObserver?.disconnect();
+    window.removeEventListener('resize', place);
+    document.removeEventListener('transitionend', sidebarMoved, true);
+    document.removeEventListener('click', onClick, true);
+    document.removeEventListener('keydown', onKeyDown, true);
+    viewer.remove();
+  };
+
+  return viewer;
 }
 
 function showEmbeddedTool(targetUrl, toolName) {
-  const overlay = createViewerShell(toolName, targetUrl);
+  const viewer = createViewerShell(toolName, targetUrl);
 
   const iframe = document.createElement('iframe');
   iframe.src = targetUrl;
@@ -136,21 +209,22 @@ function showEmbeddedTool(targetUrl, toolName) {
   Object.assign(iframe.style, {
     width: '100%',
     flex: '1',
+    minHeight: '0',
     border: '0',
     background: '#fff'
   });
 
-  overlay.appendChild(iframe);
+  viewer.appendChild(iframe);
 }
 
 function buttonStyle() {
   return {
-    border: '1px solid rgba(255,255,255,.18)',
+    border: '1px solid var(--border, rgba(255,255,255,.18))',
     borderRadius: '8px',
-    background: 'rgba(255,255,255,.08)',
-    color: '#fff',
-    padding: '8px 12px',
+    background: 'transparent',
+    color: 'var(--foreground, #f3f8f8)',
+    padding: '6px 12px',
     cursor: 'pointer',
-    font: 'inherit'
+    font: '500 13px/1.2 inherit'
   };
 }

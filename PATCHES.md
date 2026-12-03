@@ -418,6 +418,12 @@ export async function launchTool(toolName, options = {}, _legacyRole, legacyTool
     else showEmbeddedTool(data.targetUrl, toolName);
 ```
 
+### M9b. `site/assets/launch-tool.js`: the embedded viewer opens in the content area
+- **Reason:** An embedded tool (e.g. Juno) should open in OneJarc's body, with the sidebar and the top bar still visible and usable, not over the whole window.
+- **What changed:** `createViewerShell` draws the viewer as its own fixed layer laid exactly over the content area: right of `[data-slot="sidebar"]`, below the `<header>` of `[data-slot="sidebar-inset"]`. Nothing is inserted into React's DOM. A `ResizeObserver` on the inset and its header, plus window `resize` and the sidebar's `transitionend`, keep it in place when the window resizes or the sidebar collapses. `z-index: 20`, below the top bar (`z-30`), its menus and the mobile sidebar (`z-50`). Colours come from the theme variables (`--background`, `--card`, `--border`, `--foreground`).
+- **Closing:** the **Close** button; any link or button in the sidebar except its collapse rail (`[data-sidebar="rail"]`); Enter in a top-bar input (search). Opening another tool replaces it. New export `closeEmbeddedTool()`.
+- **Fallback:** without `[data-slot="sidebar-inset"]` (an error or loading screen), it covers the window as before.
+
 ### M10. DELETED `site/assets/login.js`
 - **Reason:** It was the old webhook username/password login adapter. The only reference was the dynamic `import("./login.js")` at B:9985, which B1 removed. A grep of `site/` finds no remaining reference.
 
