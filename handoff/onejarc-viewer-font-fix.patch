@@ -1,0 +1,56 @@
+From d5c47a601844d37285895ffc8ebcb1116d018425 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 00:34:52 +0000
+Subject: [PATCH] fix(viewer): valid font settings for the viewer bar; header
+ comment
+
+'inherit' isn't allowed inside the font shorthand, so browsers dropped
+the bar's and buttons' font lines (no semi-bold title, default sizes).
+Set family/size/weight/line-height separately. The file's header comment
+no longer calls the viewer full-screen. Found in review before merging.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_012URQK2ry2BpnXtjAYDFw5V
+---
+ site/assets/launch-tool.js | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/site/assets/launch-tool.js b/site/assets/launch-tool.js
+index 211c67d..d185eae 100644
+--- a/site/assets/launch-tool.js
++++ b/site/assets/launch-tool.js
+@@ -4,7 +4,7 @@
+  * (POST /api/tools/launch) and opens the URL it returns:
+  *   - openBehavior "new-tab":  a new browser tab (falls back to the viewer if pop-ups are blocked)
+  *   - openBehavior "same-tab": this tab
+- *   - otherwise ("embedded"):  the full-screen viewer below
++ *   - otherwise ("embedded"):  the viewer below, in OneJarc's content area
+  * Power BI reports come back as their secure-embed URL and open in the viewer
+  * with the user's own Power BI sign-in. See PATCHES.md.
+  */
+@@ -128,7 +128,10 @@ function createViewerShell(toolName, externalUrl) {
+     background: 'var(--card, #15191d)',
+     borderBottom: '1px solid var(--border, rgba(255,255,255,.09))',
+     color: 'var(--foreground, #f3f8f8)',
+-    font: '600 14px/1.2 inherit'
++    fontFamily: 'inherit',
++    fontSize: '14px',
++    fontWeight: '600',
++    lineHeight: '1.2'
+   });
+ 
+   const title = document.createElement('span');
+@@ -225,6 +228,9 @@ function buttonStyle() {
+     color: 'var(--foreground, #f3f8f8)',
+     padding: '6px 12px',
+     cursor: 'pointer',
+-    font: '500 13px/1.2 inherit'
++    fontFamily: 'inherit',
++    fontSize: '13px',
++    fontWeight: '500',
++    lineHeight: '1.2'
+   };
+ }
+-- 
+2.43.0
+
